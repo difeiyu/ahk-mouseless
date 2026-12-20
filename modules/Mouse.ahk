@@ -1,0 +1,641 @@
+﻿; ============================================================
+; modules/Mouse.ahk —— 用键盘控制鼠标（v1.2：移植 neo-mousekeys 的移动/滚轮/指示器）
+;
+; v1.4 改动：
+;   进 mouse 改用 Alt+Space（Home 还给了文本编辑），退出仍是 Esc（End 也留）；
+;   静止 IdleHideSeconds 秒 → 光标换成 idle.cur（隐藏态），一动就显形；
+;   退出鼠标模式 → 光标留在隐藏态，鼠标一动立刻还原系统箭头（HideOnLeave）。
+;
+; 键位：hjkl 移动、Space 按住左键、f 左键、g 右键。v1.2 新增（都在鼠标模式内）：
+;   u / n     滚轮上 / 下（按住连续滚）
+;   y / i     滚轮左 / 右
+;   Shift     减速档（光标 ×SlowFactor，滚轮切到慢速档）
+;   Esc       退出（不切输入法；切英文仍然是基础层的 *Esc）
+;
+; 每轮做的事（顺序照 neo 的 main.ahk）：
+;   1. 算 dt（真实毫秒，不是 TickMs）—— 改 TickMs 手感不变
+;   2. 修饰键门控（Ctrl/Win 按住 → 当作没有方向，按键照常走系统）
+;   3. 方向求和（hjkl 各自 ±1，正反同按自然为 0）
+;   4. Model.Step：两个模型二选一（dll 时间积分 / ahk 旧模型）→ 位移
+;   5. Wheel.Step：档位 → 单位累加 → mouse_event
+;   6. 空闲计时：超时自动退出
+; ============================================================
+
+class Mouse {
+    ; ---- 配置 ----
+    static TickMs := 10
+    static MoveMode := "Cursor"      ; Cursor = SetCursorPos / Send = MouseMove R
+    static SlowFactor := 0.2
+    static IdleSeconds := 30
+    static SlowKey := "Shift"
+    static ModPause := ["LCtrl", "RCtrl", "LWin", "RWin"]
+    static IdleHide := 0             ; 静止多少秒把光标换成隐藏态；0 = 不隐藏（v1.4.4 默认关）
+    static HideOnLeave := false      ; 退出时是否把光标留在隐藏态（v1.4.4 默认关：退出就是还原）
+
+    ; ---- 键位：只有一份（动作名 → 生效键名）----
+    ; 以前这里是 9 个 static KeyXxx 字段，Declare 里再从 KB.Bind 的返回值一个个赋过去，
+    ; 等于同一组键声明两遍（还因此漏过 u/n/y）。v1.5 起只有这张表：
+    ;   · 生产路径：Declare 里 Mouse.K := KB.Bind(...)（键名已按 keys.ini 覆盖）
+    ;   · 测试路径：Mouse.SetKeys(Map("left","h", ...))，不注册任何热键
+    static K := Map()
+    static Binds := 0        ; 兼容旧名字：就是 Mouse.K
+    static HoldKeys := []    ; 我们"按住"过的键（GuardBlock ∪ GuardWatch），ClearKeys 用
+
+    static Key(name) => (Mouse.K.Has(name) ? Mouse.K[name] : "")
+    static SetKeys(pairs) {
+        Mouse.K := Map()
+        for name, k in pairs
+            if (k != "")
+                Mouse.K[name] := k
+        Mouse.Binds := Mouse.K
+        all := []
+        for name, k in Mouse.K
+            all.Push(k)
+        Mouse.HoldKeys := Mouse.Uniq(all, [])
+        return Mouse.K
+    }
+
+    ; 去重合并两组键名（大小写无关，保留首个写法）
+    static Uniq(a, b) {
+        seen := Map(), out := []
+        for group in [a, b]
+            for k in group {
+                lk := StrLower(k)
+                if (k = "" || seen.Has(lk))
+                    continue
+                seen[lk] := 1
+                out.Push(k)
+            }
+        return out
+    }
+
+    ; ---- 运行状态 ----
+    static VX := 0                   ; 兼容旧字段，保留给测试读
+    static VY := 0
+    static Running := false
+    static TickCount := 0
+    static LastTick := 0
+    static LastMove := 0
+    static LeftHeld := false
+    static RightHeld := false        ; 右键是否是我们按下的（v1.4.1：退出时不再盲发 RIGHTUP）
+    static Hidden := false           ; 光标当前是"隐藏态"（idle.cur）
+    static Watching := false         ; "鼠标一动就还原"监听是否在跑
+    static WatchX := 0
+    static WatchY := 0
+    static EvLog := 0                ; 非 0 时把 Ev 的参数记进这里，不真发（自检用）
+    static TickFn := (*) => Mouse.Tick()
+    static WatchFn := (*) => Mouse.WatchTick()
+
+    ; ---- v1.4.5：最低层吞键（KeyGuard） ----
+    static UseGuard := true
+    static Guard := false            ; 钩子当前是否挂着
+    static GuardBlock := []          ; 完全吞掉（纯吞键：移动 / 滚轮 / 补吞的字母）
+    static GuardWatch := []          ; 只吞自动重复（要回调的键）
+    static Swallowed := 0            ; 补吞了多少个键（Declare 时算出来，日志里能看到）
+
+    ; 按键状态的唯一读取口。
+    ; 正常运行时就是物理态 GetKeyState(k,"P")；
+    ; 自检时把 TestKeys 设成 Map（k → 0/1），用来在"没有真键盘"的情况下
+    ; 跑通整条 Tick → Motion → SetCursorPos 链路
+    ; （keybd_event 注入的键物理态为 0，AHK 钩子不认，实测过）。
+    static TestKeys := 0
+    static Phys(k) {
+        if (IsObject(Mouse.TestKeys)) {
+            if (Mouse.TestKeys.Has(k))
+                return Mouse.TestKeys[k]
+            ; "Shift" 这类泛称：左右任一按着都算（真机 GetKeyState 就是这个语义）
+            if (k = "Shift" || k = "Ctrl" || k = "Alt" || k = "Win") {
+                for side in ["L", "R"]
+                    if (Mouse.TestKeys.Has(side . k))
+                        return Mouse.TestKeys[side . k]
+            }
+            return 0
+        }
+        ; v1.4.5：鼠标模式挂着 KeyGuard 时，被它独占的键 AHK 钩子根本收不到，
+        ; GetKeyState 永远是 0 —— 必须问 KeyGuard 要状态，否则光标不动。
+        if (KeyGuard.Active) {
+            if (k = "Shift" || k = "Ctrl" || k = "Alt" || k = "Win") {
+                for side in ["L", "R"] {
+                    vk := 0
+                    try vk := GetKeyVK(side . k)
+                    if (vk && KeyGuard.IsDown(vk))
+                        return 1
+                }
+                return GetKeyState(k, "P") ? 1 : 0
+            }
+            vk := 0
+            try vk := GetKeyVK(k)
+            if (vk && KeyGuard.Block.Has(vk))
+                return KeyGuard.IsDown(vk)
+        }
+        return GetKeyState(k, "P") ? 1 : 0
+    }
+
+    static Declare() {
+        Mouse.TickMs := Mouse.ClampInt(Config.Num("Mouse", "TickMs", 10), 8, 33)
+        Mouse.MoveMode := StrLower(Config.Get("Mouse", "MoveMode", "Cursor"))
+        Mouse.SlowFactor := Config.Num("Mouse", "SlowFactor", 0.2)
+        Mouse.IdleSeconds := Config.Num("Mouse", "IdleSeconds", 30)
+        Mouse.SlowKey := Config.Get("Mouse", "SlowKey", "Shift")
+        Mouse.ModPause := Mouse.ParseMods(Config.List("Mouse", "ModPause", "Ctrl,Win"))
+        Mouse.IdleHide := Config.Num("Mouse", "IdleHideSeconds", 0)
+        Mouse.HideOnLeave := Config.Bool("Mouse", "HideOnLeave", 0)
+        ; v1.4.5：最低层吞键钩子（WH_KEYBOARD_LL）。设 0 就退回"纯热键吞键"，
+        ; 万一哪天钩子和别的软件打架，这个是逃生门。
+        Mouse.UseGuard := Config.Bool("Mouse", "GuardHook", 1)
+
+        ; v1.4.6：位移模型二选一 —— dll（acc_model.dll，按时间积分、慢起步）
+        ; 或 ahk（旧 neo 模型）。DLL 载入失败会自动退回 ahk，不会让模式失效。
+        MV := Model.Init(Config.Get("Mouse", "Model", "dll")
+                       , Config.Get("Mouse", "ModelDll", "acc_model.dll")
+                       , Config.Num("Mouse", "SpeedRatio", 2000)
+                       , Config.Num("Mouse", "SpeedMax", 2000)
+                       , Config.Bool("Mouse", "StopOnRelease", 1)
+                       , Config.Num("Mouse", "SpeedInitial", 400)
+                       , Config.Num("Mouse", "SpeedAccel", 1.175))
+        try Util.Log("位移模型=" MV (MV = "dll" ? "（" Accel.Version "）" : ""))
+        Wheel.Configure(Config.Num("Mouse", "WheelNormal", 20)
+                      , Config.Num("Mouse", "WheelSlow", 2)
+                      , Config.Bool("Mouse", "WheelInertia", 1)
+                      , Config.Num("Mouse", "WheelDecay", 0.85))
+
+        ; v1.4.4：默认**不再**在文本框里让位。
+        ; 原来是 1（守卫 nottext）：在记事本 / 地址栏 / 任何输入框里按下 Alt+Space 时，
+        ; 热键条件不成立 → 直接落到系统，弹出窗口菜单，用户以为"鼠标模式坏了"
+        ; （实测就是记事本里按 Alt+Space 没反应）。要旧行为把 [Mouse] GuardTextInput 设 1。
+        guardText := Config.Bool("Mouse", "GuardTextInput", 0)
+        KB.Modal := Config.Bool("Mouse", "Modal", 1)
+
+        ; 指示器：自检模式下绝不能碰系统光标
+        if (!App.DryRun)
+            Indicator.Init(Config.Bool("Mouse", "Indicator", 1)
+                         , Config.Get("Mouse", "IndicatorScope", "arrow"))
+
+        ; ---- 声明（一个键只在这里出现一次；键名、Shift 变体、抬起事件全自动派生） ----
+        ; Tick / WheelDir / ClearKeys 读的键名来自 Bind 的返回值（Mouse.K），
+        ; 所以热键和轮询用的是同一份键名，不存在第二份来源。
+        ; shift: 1 = 额外吞掉 Shift+键：Shift 是我们的减速键，不吞掉的话
+        ; 按住 Shift 慢速移动时字母会漏进前台程序（neo 的
+        ; SystemAllowShiftHotkeys 就是干这个的）。
+        tbl := {
+            ; ---- 进出 ----
+            ; Alt+Space 进（原来是 Home；Home 还给了文本编辑）。
+            ; v1.4.4：默认在文本框里也抢（GuardTextInput 默认 0），
+            ; 否则在记事本里按 Alt+Space 只会弹窗口菜单、进不了模式。
+            enter:      {key: "!Space", desc: "进入鼠标键模式（Alt+Space）", mode: "*"
+                       , guard: guardText ? "nottext" : "", fn: (*) => Mouse.Enter()},
+            leave:      {key: "End", desc: "退出鼠标键模式（End）", mode: "*"
+                       , guard: "inmouse", fn: (*) => Mouse.Leave()},
+            exit:       {key: "Esc", desc: "退出鼠标键模式（Esc）", mode: "mouse"
+                       , fn: (*) => Mouse.Leave()},
+
+            ; ---- 移动：只吞键，真正位移由 Tick 读物理键完成 ----
+            left:       {key: "h", desc: "鼠标键模式：吞键（左）", mode: "mouse", shift: 1},
+            down:       {key: "j", desc: "鼠标键模式：吞键（下）", mode: "mouse", shift: 1},
+            up:         {key: "k", desc: "鼠标键模式：吞键（上）", mode: "mouse", shift: 1},
+            right:      {key: "l", desc: "鼠标键模式：吞键（右）", mode: "mouse", shift: 1},
+
+            ; ---- 滚轮：同样只吞键 ----
+            wheelUp:    {key: "u", desc: "鼠标键模式：吞键（上滚）", mode: "mouse", shift: 1},
+            wheelDown:  {key: "n", desc: "鼠标键模式：吞键（下滚）", mode: "mouse", shift: 1},
+            wheelLeft:  {key: "y", desc: "鼠标键模式：吞键（左滚）", mode: "mouse", shift: 1},
+            wheelRight: {key: "i", desc: "鼠标键模式：吞键（右滚）", mode: "mouse", shift: 1},
+
+            ; ---- 点击 ----
+            leftDown:   {key: "Space", desc: "鼠标键模式：左键按下", mode: "mouse"
+                       , fn: (*) => Mouse.LeftDown()
+                       , up: (*) => Mouse.LeftUp(), upDesc: "鼠标键模式：左键松开"},
+            click:      {key: "f", desc: "鼠标键模式：左键单击", mode: "mouse"
+                       , fn: (*) => Mouse.LeftClick()},
+            rightClick: {key: "g", desc: "鼠标键模式：右键单击", mode: "mouse"
+                       , fn: (*) => Mouse.RightClick()},
+        }
+
+        ; 全模态模式里没绑的裸键必须"什么也不做"：Modal=1 只拦得住别的模块的
+        ; 绑定，拦不住"字母直接漏进前台程序"（v1.4 用户实测的 26 个字母漏键）。
+        ;
+        ; v1.4.5：名单不再手写。原来是写死 "abcdemopqrstvwxz"，键位一改
+        ; （线下把移动换成 a/s/w/d、滚轮换成 k/j/h/l）名单就漏了 u/n/y，
+        ; 于是这三个键在鼠标模式里"既不移动也不吞"，直接漏进前台程序。
+        ; SwallowRest 会按**当前键表**算出"没用到的字母/数字"全吞。
+        if (KB.Modal && Config.Bool("Mouse", "Swallow", 1))
+            Mouse.Swallowed := KB.SwallowRest("mouse", tbl, "鼠标键模式", "mouse")
+
+        ; 键位的唯一来源：KB.Bind 的返回值（键名已按 keys.ini 覆盖）。
+        ; 之后 Tick / WheelDir / ClearKeys / 测试全部走 Mouse.Key(name)，不再有第二份字段。
+        Mouse.Binds := KB.Bind("mouse", {}, tbl)
+        Mouse.K := Mouse.Binds
+
+        ; ---- v1.4.5：算出"钩子要吞的键" ----
+        ; Block：纯吞键（移动 / 滚轮 / 补吞的字母数字）→ 按下就在钩子里扔掉，
+        ;        连自动重复一起吞。位移靠 Tick 轮询 KeyGuard.IsDown()。
+        ; Watch：要回调的键（Space / f / g / Esc）→ 首次放行给热键，
+        ;        只吞自动重复（按住不会变成连击，也不会漏出字母）。
+        block := [], watch := []
+        for name in tbl.OwnProps() {
+            row := tbl.%name%
+            eff := Mouse.Binds.Has(name) ? Mouse.Binds[name] : ""
+            if (eff = "")
+                continue
+            pure := !row.HasOwnProp("fn") && !row.HasOwnProp("up")
+            for k in StrSplit(eff, "|") {
+                k := Trim(k)
+                if (k = "" || RegExMatch(k, "[\^!\+#<>]"))
+                    continue
+                if (pure) {
+                    block.Push(k)
+                    if (row.HasOwnProp("shift") && row.shift && KB.PlainKey(k))
+                        block.Push("+" k)
+                } else
+                    watch.Push(k)
+            }
+        }
+        ; v1.4.5 实测坑：物理上 f 与 F 是**同一个 VK**（f / shift 变体只差一个字符）。
+        ; SwallowRest 会给"没绑的 Tx 的 shift 变体"补一条吞键行，于是同一个 VK
+        ; 可能同时出现在 Block（吞）和 Watch（放行给热键）里 —— 钩子先判 Block，
+        ; 结果 f 单击彻底没反应。规则：**同一个 VK 以 Watch 为准**，Shift 变体
+        ; 交给 AHK 那层去吞（热键 "F" 就是 +f，实测只会命中 +f，不会误触裸键）。
+        wset := Map()
+        for k in watch {
+            vk := 0
+            try vk := GetKeyVK(k)
+            if (vk)
+                wset[vk] := 1
+        }
+        if (wset.Count) {
+            keep := []
+            for k in block {
+                vk := 0
+                try vk := GetKeyVK(k)
+                if (!vk || !wset.Has(vk))
+                    keep.Push(k)
+            }
+            block := keep
+        }
+        Mouse.GuardBlock := block
+        Mouse.GuardWatch := watch
+        ; ClearKeys 要补抬的键 = 两张表的并集（去重）。不再手写第二份名单。
+        Mouse.HoldKeys := Mouse.Uniq(block, watch)
+
+        ; 切窗口自动回主模式：登记"鼠标模式怎么退"
+        Modes.OnLeave("mouse", (*) => Mouse.Leave())
+    }
+
+    ; ---------- 模式切换 ----------
+    static Enter(*) {
+        if (Modes.Current = "mouse")
+            return
+        ; 注意：这里**不**补抬任何键。进模式的键（Alt+Space）还按着修饰键，
+        ; 乱发一堆 up 只会把 Alt+x 灌进前台窗口。真正的补抬在 Leave 里按
+        ; "确实按住过的键"精确做。
+        Model.Reset()
+        Wheel.Reset()
+        Mouse.LeftHeld := false
+        Mouse.LastTick := A_TickCount
+        Mouse.LastMove := A_TickCount
+        Mouse.StopWatch()               ; 退出时挂的"一动就还原"监听，回来就撤掉
+        Mouse.Hidden := false
+        Mouse.LeftHeld := false
+        Mouse.RightHeld := false
+        Modes.Current := "mouse"
+        ModeBar.Hide()
+        Indicator.Set("main")
+        ; v1.4.5：进模式就挂最低层吞键钩子（挡"按住/hold 漏原始字母"）
+        Mouse.Guard := Mouse.UseGuard ? KeyGuard.Start(Mouse.GuardBlock, Mouse.GuardWatch) : false
+        if (Mouse.UseGuard && !Mouse.Guard)
+            Util.Log("警告：KeyGuard 钩子安装失败，退回纯热键吞键（可能漏键）")
+        Modes.Watch()                   ; 切窗口就自动退出（v1.4.5）
+        if (!Mouse.Running) {
+            Mouse.Running := true
+            SetTimer(Mouse.TickFn, Mouse.TickMs)
+        }
+        Util.Log("进入鼠标键模式")
+        Util.Tip("鼠标键模式：hjkl 移动 / unyi 滚动 / Shift 慢速 / Space 拖动 / f 左键 / g 右键 / Alt+Space 或 Esc 退出", 2200)
+    }
+
+    static Leave(*) {
+        if (Modes.Current != "mouse")
+            return
+        SetTimer(Mouse.TickFn, 0)
+        Mouse.Running := false
+        Mouse.VX := 0
+        Mouse.VY := 0
+        stuck := KeyGuard.DownNames()    ; 必须在 Stop 之前取：Stop 会清空按下集
+        KeyGuard.Stop()                 ; 先摘钩子，后面的 Send / 点击才不受影响
+        Modes.Unwatch()
+        Mouse.Release()
+        Mouse.ClearKeys(stuck)
+        Model.Reset()
+        Wheel.Reset()
+        Mouse.StopWatch()
+        Modes.Current := "base"
+        Mouse.Hidden := false
+        ; v1.4.4：退出就还原系统光标（用户口径："离开鼠标模式后没有状态指示器"）。
+        ; 想要 neo 那种"退出后留一个未活动隐藏态"的，把 [Mouse] HideOnLeave 设 1。
+        if (Mouse.HideOnLeave)
+            Mouse.HideCursor()          ; 留在"未活动久了"的隐藏态
+        else
+            Indicator.Restore()
+        Util.Log("退出鼠标键模式")
+        Util.Tip(0, 0)
+    }
+
+    ; ---------- 隐藏态（neo 的 idle.cur） ----------
+    ; 透明光标出现后，鼠标一动（物理鼠标或键盘驱动）就还原：
+    ;   · 在鼠标模式里 → 还原成 main（模式还在，皮肤该是这个）
+    ;   · 已经退出     → 还原成系统箭头（这才是"未活动久了"的样子）
+    ; 所以不存在"光标找不到了"的情况。
+    static HideCursor(watch := true) {
+        if (!Indicator.Use)
+            return
+        Indicator.Set("idle")           ; 已经是 idle 就是空操作（Set 会返回 0，所以下面看状态不看返回值）
+        if (Indicator.Cur != "idle")
+            return Indicator.Restore()  ; 换不上（缺 idle.cur 之类）就别留个透明光标
+        Mouse.Hidden := true
+        if (!watch)
+            return
+        pt := Mouse.CursorXY()
+        Mouse.WatchX := pt.X
+        Mouse.WatchY := pt.Y
+        if (!Mouse.Watching) {
+            Mouse.Watching := true
+            SetTimer(Mouse.WatchFn, 120)
+        }
+    }
+
+    static WatchTick(*) {
+        if (!Mouse.Hidden)
+            return Mouse.StopWatch()
+        pt := Mouse.CursorXY()
+        if (pt.X = Mouse.WatchX && pt.Y = Mouse.WatchY)
+            return
+        Mouse.StopWatch()
+        Mouse.Hidden := false
+        if (Modes.Current = "mouse")
+            Indicator.Set("main")
+        else
+            Indicator.Restore()
+        Util.Log("鼠标移动，光标已还原")
+    }
+
+    static StopWatch(*) {
+        if (!Mouse.Watching)
+            return
+        SetTimer(Mouse.WatchFn, 0)
+        Mouse.Watching := false
+    }
+
+    static CursorXY() {
+        pt := Buffer(8, 0)
+        DllCall("GetCursorPos", "Ptr", pt)
+        return {X: NumGet(pt, 0, "Int"), Y: NumGet(pt, 4, "Int")}
+    }
+
+    ; 鼠标模式把 hjkl 吞掉了，万一某次抬起没送到（切窗口、脚本重载、
+    ; 按住 Shift 时 Up 事件不匹配），物理状态会一直是"按下"。
+    ;
+    ; v1.5.1 的三个坑（用户实测"多进几次鼠标模式会按下很多 Ctrl+Alt"）：
+    ;  ① 原来把整张吞键名单（46 个键）全部补抬一遍 —— 而进模式的热键是 Alt+Space，
+    ;     Alt 还按着，于是这 46 个 {x up} 全变成 **Alt+x** 灌进前台窗口，
+    ;     看起来就是"按下了一堆 Ctrl/Alt"。→ 只补抬"此刻真的按住"的键
+    ;     （KeyGuard.Down，调用方在 Stop 之前取好传进来）。
+    ;  ② 一个键一次 Send（46 次）。AHK 每次 Send 都会把物理按住的修饰键松开再按回去，
+    ;     于是额外多出一串修饰键事件 → 改成一次 Send 发完。
+    ;  ③ HoldKeys 里的 "+j" / "+i" 是 Shift 变体，物理上就是 j / i，重复发只会顺带按 Shift。
+    ;     → 只发基础键名，并去重。
+    ; list 为空 = 没有已知按住的键 = 什么都不发（绝大多数情况就是 0 次按键）。
+    static ClearKeys(list := 0) {
+        if (!IsObject(list))
+            return
+        seen := Map()
+        s := ""
+        for k in list {
+            k := Trim(k)
+            if (k = "" || seen.Has(k))
+                continue
+            seen[k] := 1
+            s .= "{" k " up}"
+        }
+        if (s != "")
+            Send(s)
+    }
+
+    ; ---------- 每轮 ----------
+    static Tick(*) {
+        Mouse.TickCount += 1
+        if (Modes.Current != "mouse")
+            return
+
+        now := A_TickCount
+        dt := now - Mouse.LastTick
+        Mouse.LastTick := now
+        if (dt <= 0)
+            dt := Mouse.TickMs
+        if (dt > 100)                 ; 被系统挂起过，别让它一次跳很远
+            dt := 100
+
+        ; 全局让位（config 排除名单）：不动、不滚，交给系统
+        if (!Apps.Excluded()) {
+            ; 左键自愈：物理键已经抬起，但我们没收到 Up 事件 → 主动抬
+            kLD := Mouse.Key("leftDown")
+            if (Mouse.LeftHeld && kLD != "" && !Mouse.Phys(kLD))
+                Mouse.LeftUp()
+
+            slow := (Mouse.SlowKey != "" && Mouse.Phys(Mouse.SlowKey))
+            gated := Mouse.ModDown()
+            factor := slow ? Mouse.SlowFactor : 1.0
+
+            ; 方向求和（neo 的 axisMap：Left -1 / Right +1 / Down +1 / Up -1）
+            dirX := 0
+            dirY := 0
+            kL := Mouse.Key("left"), kR := Mouse.Key("right")
+            kU := Mouse.Key("up"),   kD := Mouse.Key("down")
+            if (kL != "")
+                dirX += -Mouse.Phys(kL)
+            if (kR != "")
+                dirX += Mouse.Phys(kR)
+            if (kU != "")
+                dirY += -Mouse.Phys(kU)
+            if (kD != "")
+                dirY += Mouse.Phys(kD)
+
+            d := Model.Step(dt, dirX, dirY, factor, gated)
+            Mouse.VX := d.X
+            Mouse.VY := d.Y
+            if (d.X != 0 || d.Y != 0) {
+                if (Mouse.Hidden) {                  ; 一动就把光标显出来
+                    Mouse.Hidden := false
+                    Indicator.Set("main")
+                }
+                Mouse.MoveBy(d.X, d.Y)
+                Mouse.LastMove := now
+            }
+
+            Wheel.Step(dt, Mouse.WheelDir(gated), slow, gated)
+            if (Wheel.Busy())
+                Mouse.LastMove := now
+        }
+
+        ; 静止超时 → 换成隐藏态（neo 的 HideCursorAfterSeconds）；
+        ; 监听照开：真鼠标一动就还原，否则模式里光标会"消失到下一次按键"
+        if (Mouse.IdleHide > 0 && !Mouse.Hidden && now - Mouse.LastMove > Mouse.IdleHide * 1000)
+            Mouse.HideCursor(true)
+
+        ; 空闲自动退出（M18）
+        if (Mouse.IdleSeconds > 0 && now - Mouse.LastMove > Mouse.IdleSeconds * 1000) {
+            Mouse.Leave()
+            Util.Tip("鼠标键模式：空闲 " Round(Mouse.IdleSeconds) " 秒，已自动退出", 1800)
+            Util.Log("鼠标键模式：空闲超时退出")
+        }
+    }
+
+    ; neo 的 wheels.ahk：上下同按 / 左右同按 → 不滚；
+    ; 多个方向同时按时的优先级照抄 neo 的 axisMap 顺序（Left, Down, Up, Right）
+    static WheelDir(gated) {
+        if (gated)
+            return ""
+        up := Mouse.Phys(Mouse.Key("wheelUp"))
+        dn := Mouse.Phys(Mouse.Key("wheelDown"))
+        lf := Mouse.Phys(Mouse.Key("wheelLeft"))
+        rt := Mouse.Phys(Mouse.Key("wheelRight"))
+        if ((up && dn) || (lf && rt))
+            return ""
+        if (lf)
+            return "left"
+        if (dn)
+            return "down"
+        if (up)
+            return "up"
+        if (rt)
+            return "right"
+        return ""
+    }
+
+    static ModDown() {
+        for k in Mouse.ModPause
+            if (Mouse.Phys(k))
+                return true
+        return false
+    }
+
+    ; Ctrl/Win/Alt → 具体左右键名（GetKeyState 读物理状态）
+    static ParseMods(list) {
+        out := []
+        for item in list {
+            switch StrLower(Trim(item)) {
+                case "ctrl": out.Push("LCtrl", "RCtrl")
+                case "win":  out.Push("LWin", "RWin")
+                case "alt":  out.Push("LAlt", "RAlt")
+                case "shift": out.Push("LShift", "RShift")
+            }
+        }
+        return out.Length ? out : ["LCtrl", "RCtrl", "LWin", "RWin"]
+    }
+
+    ; ---------- 移动输出 ----------
+    ; Cursor：GetCursorPos + SetCursorPos（neo 的主路径，最跟手；
+    ;   但它是"直接改坐标"，对读 Raw Input 的全屏游戏可能无效）
+    ; Send：MouseMove R（走真实输入，兼容性最好）
+    static MoveBy(dx, dy) {
+        if (App.DryRun)                 ; 自检/离线断言里绝不移动真实光标
+            return
+        if (Mouse.MoveMode = "send") {
+            MouseMove(dx, dy, 0, "R")
+            return
+        }
+        pt := Buffer(8, 0)
+        DllCall("GetCursorPos", "Ptr", pt)
+        x := NumGet(pt, 0, "Int") + dx
+        y := NumGet(pt, 4, "Int") + dy
+        DllCall("SetCursorPos", "Int", x, "Int", y)
+    }
+
+    static ClampInt(v, lo, hi) => (v < lo) ? lo : (v > hi ? hi : v)
+
+    ; ---------- 按键发送 ----------
+    ; 保留 mouse_event：游戏里比 SendInput 的兼容性更好。
+    ; EvLog 非 0 时只记账不真发（自检里要断言"退出时到底发了什么"）。
+    static Ev(flags) {
+        if (Mouse.EvLog !== 0) {
+            Mouse.EvLog.Push(flags)
+            return
+        }
+        DllCall("mouse_event", "UInt", flags, "UInt", 0
+              , "UInt", 0, "UInt", 0, "UPtr", 0)
+    }
+
+    static LeftDown(*) {
+        Mouse.Ev(0x0002)
+        Mouse.LeftHeld := true
+        Indicator.Set("hold")
+    }
+
+    static LeftUp(*) {
+        ; v1.5.1：没按下过就别补抬起。
+        ; 进模式的热键是 Alt+Space，那只 Space 的"抬起"会落在已经进模式之后，
+        ; 命中 Space Up 这条绑定 → 无条件 mouse_event(LBUTTONUP) = 一次凭空抬起，
+        ; 前台程序（资源管理器之类）会当成一次点击。和 v1.4 修过的右键那处同源。
+        if (Mouse.LeftHeld || GetKeyState("LButton", "P"))
+            Mouse.Ev(0x0004)
+        Mouse.LeftHeld := false
+        if (Modes.Current = "mouse") {
+            Mouse.Hidden := false
+            Indicator.Set("main")
+        }
+    }
+
+    static RightDown(*) {
+        Mouse.Ev(0x0008)
+        Mouse.RightHeld := true
+    }
+    static RightUp(*) {
+        Mouse.Ev(0x0010)
+        Mouse.RightHeld := false
+    }
+
+    static LeftClick(*) {
+        Mouse.LeftDown()
+        Sleep 20
+        Mouse.LeftUp()
+    }
+
+    static RightClick(*) {
+        Mouse.RightDown()
+        Sleep 20
+        Mouse.RightUp()
+    }
+
+    ; 退出 / 关闭时收尾。
+    ; v1.4 的写法是"无条件 mouse_event(RIGHTUP)"，结果每退出一次鼠标模式，
+    ; 系统就收到一个没有对应按下的右键抬起 —— 资源管理器之类把它当成一次
+    ; 右键点击，于是弹出右键菜单（用户实测："退出后弹出右键效果"）。
+    ; 现在只补发"我们确实按下过、或物理上还按着"的键。
+    static Release() {
+        if (Mouse.LeftHeld || GetKeyState("LButton", "P"))
+            Mouse.Ev(0x0004)
+        Mouse.LeftHeld := false
+        if (Mouse.RightHeld || GetKeyState("RButton", "P"))
+            Mouse.Ev(0x0010)
+        Mouse.RightHeld := false
+    }
+
+    ; ---------- 收尾 ----------
+    static InstallExitHook() {
+        OnExit((*) => Mouse.OnExit())
+    }
+
+    static OnExit(*) {
+        SetTimer(Mouse.TickFn, 0)
+        Mouse.Running := false
+        Mouse.VX := 0
+        Mouse.VY := 0
+        stuck := KeyGuard.DownNames()
+        KeyGuard.Stop()
+        Modes.Unwatch()
+        Mouse.Release()
+        Mouse.ClearKeys(stuck)
+        Mouse.StopWatch()
+        Mouse.Hidden := false
+        Indicator.Restore()
+    }
+}

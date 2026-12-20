@@ -1,0 +1,9 @@
+*.log
+*.bak
+*.md
+
+/dist/
+/build/
+/out/
+/test/
+*.exe
