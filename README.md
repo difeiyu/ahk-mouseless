@@ -2,7 +2,7 @@
 
 **一副键盘操作整个 Windows：光标、滚轮、搬窗口、Vim 式编辑，而且每个窗口记得自己上次的模式。**
 
-![demo](docs/demo.gif)
+![demo](docs/demo.mp4)
 
 ---
 
