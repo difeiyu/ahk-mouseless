@@ -1,9 +1,42 @@
+# 运行日志与统计（本机产物）
 *.log
-*.bak
-*.md
+ahk.log
+fire.log
+/stats.ini
+/selftest.err
 
+# Rust 构建产物
+/rs/target/
 /dist/
 /build/
 /out/
+
+# 测试产物（真按键 / 截图 / 输出）
 /test/
-*.exe
+!/test/blackbox/
+
+/docs/
+!/docs/demo.mp4
+
+# 系统垃圾
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 给下一次开工看的会话上下文（不进仓库）
+/会话上下文.md
+/AHK-v2-踩坑清单.md
+/开发日志.md
+/模块开发手册.md
+
+# 运行期状态（每个用户自己生成，不进仓库）
+winstate.ini
+swallow.ini
+match.ini
+/test/*.ini
+
+# Python 缓存（pytest）
+.pytest_cache/
+__pycache__/
+*.pyc
+

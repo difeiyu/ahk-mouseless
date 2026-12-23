@@ -25,6 +25,14 @@ class SettingsGui {
     static HsTrig := 0
     static HsEnable := 0
     static Warn := 0
+    static SwLV := 0
+    static SwMaster := 0
+    static SwRec := 0
+    static ModLV := 0
+    static MatchCombo := 0
+    static MatchEdit := 0
+    static MatchText := 0
+    static WinLV := 0
 
     static Rows := []          ; 与热键表行一一对应（受筛选影响）
     static All := []           ; 全部动作记录
@@ -68,7 +76,7 @@ class SettingsGui {
         SettingsGui.G := g
         g.OnEvent("Close", (*) => SettingsGui.OnClose())
 
-        tab := g.Add("Tab3", "w900 h500", ["热键", "热字串"])
+        tab := g.Add("Tab3", "w900 h500", ["热键", "热字串", "吞键", "模块", "匹配", "窗口"])
         SettingsGui.Tab := tab
         SettingsGui.Trace("tab")
 
@@ -150,6 +158,94 @@ class SettingsGui {
             , "正文（替换内容）写在 modules\Text.ahk 里，这里只改触发词与启用状态。"
             . "改完同样要点“保存并生效”。")
         SettingsGui.Trace("page2")
+
+        ; ===== 页3：吞键（v1.7.0，T3）=====
+        tab.UseTab(3)
+        slv := g.Add("ListView", "x10 y44 w880 h300 -Multi", ["键", "模式", "次数", "最近"])
+        slv.ModifyCol(1, 120)
+        slv.ModifyCol(2, 90)
+        slv.ModifyCol(3, 70)
+        slv.ModifyCol(4, 140)
+        SettingsGui.SwLV := slv
+
+        swMaster := g.Add("CheckBox", "x10 y352 w420 h22"
+            , "吞键总开关（关掉后“纯吞键”键位不生效，键原样漏给前台）")
+        swMaster.Value := SwallowLog.Master ? 1 : 0
+        swMaster.OnEvent("Click", (ctl, *) => SettingsGui.ToggleSwallow(ctl))
+        SettingsGui.SwMaster := swMaster
+
+        swRec := g.Add("CheckBox", "x440 y352 w160 h22", "记录吞键")
+        swRec.Value := SwallowLog.Record ? 1 : 0
+        swRec.OnEvent("Click", (ctl, *) => SettingsGui.ToggleSwallowLog(ctl))
+        SettingsGui.SwRec := swRec
+
+        bsw := g.Add("Button", "x620 y348 w110 h26", "刷新")
+        bsw.OnEvent("Click", (*) => (SettingsGui.FillSwallow(), SettingsGui.Warn.Text := ""))
+        bsc := g.Add("Button", "x740 y348 w120 h26", "清空记录")
+        bsc.OnEvent("Click", (*) => SettingsGui.ClearSwallow())
+        g.Add("Text", "x10 y380 w880 h40 cGray"
+            , "记录的是“被吞掉的键”（不含真正执行了动作的移动/点击键）。"
+            . "某个键按了没反应时，先来这里看它是不是被吞了；确认后可以把总开关关掉。")
+        SettingsGui.Trace("page3")
+
+        ; ===== 页4：模块（v1.7.0，T3）=====
+        tab.UseTab(4)
+        mlv := g.Add("ListView", "x10 y44 w880 h300 -Multi", ["模块", "状态", "文件"])
+        mlv.ModifyCol(1, 140)
+        mlv.ModifyCol(2, 180)
+        mlv.ModifyCol(3, 520)
+        SettingsGui.ModLV := mlv
+
+        bmr := g.Add("Button", "x10 y350 w110 h26", "刷新")
+        bmr.OnEvent("Click", (*) => SettingsGui.FillModules())
+        bom := g.Add("Button", "x130 y350 w170 h26", "打开 modules 目录")
+        bom.OnEvent("Click", (*) => Run(A_ScriptDir . "\modules"))
+        g.Add("Text", "x310 y354 w580 h22 cGray"
+            , "状态「未加载」= 目录里有文件但没被 #Include（或没调 Modules.Register）。")
+        g.Add("Text", "x10 y382 w880 h40 cGray"
+            , "停用某个模块：在本行双击不好用，直接在 config.ini 写 [Modules] 模块名=0 再 Reload。")
+        SettingsGui.Trace("page4")
+
+        ; ===== 页5：匹配（v1.7.0，T2）=====
+        tab.UseTab(5)
+        g.Add("Text", "x10 y50 w60 h20", "命名空间")
+        mc := g.Add("ComboBox", "x76 y46 w200 h200 ReadOnly", [])
+        mc.OnEvent("Change", (*) => SettingsGui.PickNs())
+        SettingsGui.MatchCombo := mc
+        SettingsGui.MatchEdit := g.Add("Edit", "x286 y46 w480 h24")
+        bmt := g.Add("Button", "x776 y44 w110 h26", "解释当前窗口")
+        bmt.OnEvent("Click", (*) => SettingsGui.ExplainRule())
+        bms := g.Add("Button", "x10 y80 w110 h26", "保存规则")
+        bms.OnEvent("Click", (*) => SettingsGui.SaveRule())
+
+        SettingsGui.MatchText := g.Add("Text", "x10 y116 w880 h60 cGray"
+            , "规则语法：exe:xxx.exe&class:YYY | 通配 * ；| = 或，& = 与。存进 match.ini [Match]。")
+        g.Add("Text", "x10 y180 w880 h180 cGray"
+            , "为什么需要它：同一个进程可能开好几个窗口（PowerToys 速览 = 一个 WinUI 主窗 + 两个"
+            . "SMTC 媒体窗 + IME 窗），只认 exe 会把键绑到不该绑的窗口上。"
+            . "这里给每个模块的“应用”规则单独开一个覆盖位，点“解释当前窗口”能逐条看到某个字段为什么没过。")
+        SettingsGui.Trace("page5")
+
+        ; ===== 页6：窗口（v1.7.0，T5）=====
+        tab.UseTab(6)
+        wlv := g.Add("ListView", "x10 y44 w880 h300 -Multi", ["窗口", "位置", "最大化", "模式", "时间"])
+        wlv.ModifyCol(1, 340)
+        wlv.ModifyCol(2, 190)
+        wlv.ModifyCol(3, 70)
+        wlv.ModifyCol(4, 80)
+        wlv.ModifyCol(5, 120)
+        SettingsGui.WinLV := wlv
+
+        bwr := g.Add("Button", "x10 y350 w110 h26", "刷新")
+        bwr.OnEvent("Click", (*) => SettingsGui.FillWinState())
+        bwc := g.Add("Button", "x130 y350 w150 h26", "清空窗口记忆")
+        bwc.OnEvent("Click", (*) => SettingsGui.ClearWinState())
+        bwo := g.Add("Button", "x290 y350 w150 h26", "打开 winstate.ini")
+        bwo.OnEvent("Click", (*) => Run('notepad.exe "' WinState.File '"'))
+        g.Add("Text", "x10 y382 w880 h40 cGray"
+            , "只记“进过非 base 模式”或已存在记录的窗口（[WinState] AnyWindow=1 可改成全记）。"
+            . "关窗口或退出时落盘；下次同一个窗口（按 path|class|title 认）出现时恢复位置、大小与模式。")
+        SettingsGui.Trace("page6")
 
         SettingsGui.Refresh()
         SettingsGui.Trace("refreshed")
@@ -260,6 +356,69 @@ class SettingsGui {
         SettingsGui.FillList()
         SettingsGui.FillHotstrings()
         SettingsGui.FillCombo()
+        SettingsGui.FillSwallow()
+        SettingsGui.FillModules()
+        SettingsGui.FillNamespaces()
+        SettingsGui.FillWinState()
+    }
+
+    ; ---------- 页3 吞键 ----------
+    static FillSwallow() {
+        lv := SettingsGui.SwLV
+        if (!lv)
+            return
+        lv.Delete()
+        for r in SwallowLog.List()
+            lv.Add("", r.Key, r.Mode, r.N, r.Last)
+        if (SettingsGui.SwMaster)
+            SettingsGui.SwMaster.Value := SwallowLog.Master ? 1 : 0
+        if (SettingsGui.SwRec)
+            SettingsGui.SwRec.Value := SwallowLog.Record ? 1 : 0
+    }
+
+    static ToggleSwallow(ctl) {
+        SwallowLog.Master := ctl.Value ? true : false
+        Config.Set("Keyboard", "Swallow", ctl.Value ? 1 : 0)
+        ; 总开关只影响"以后"的判定：KB.Eligible 每次按都现读 Master，所以立刻生效；
+        ; 但已经注册的热键还在（只是会被拦），不用 Reload。
+        SettingsGui.Warn.Text := ctl.Value ? "吞键已开：纯吞键键位生效" : "吞键已关：纯吞键键位会让键漏给前台"
+    }
+
+    static ToggleSwallowLog(ctl) {
+        SwallowLog.Record := ctl.Value ? true : false
+        Config.Set("Keyboard", "SwallowLog", ctl.Value ? 1 : 0)
+        SettingsGui.Warn.Text := ctl.Value ? "已开启吞键记录" : "已停止记录（已有记录保留）"
+    }
+
+    static ClearSwallow(*) {
+        if (MsgBox("清空吞键记录？", "设置台", "YesNo Icon?") != "Yes")
+            return
+        SwallowLog.Clear()
+        SettingsGui.FillSwallow()
+        SettingsGui.Warn.Text := "吞键记录已清空"
+    }
+
+    ; ---------- 页4 模块 ----------
+    static FillModules() {
+        lv := SettingsGui.ModLV
+        if (!lv)
+            return
+        lv.Delete()
+        seen := Map()
+        for cls in Modules.Reg {
+            nm := Modules.Name(cls)
+            seen[nm] := 1
+            st := Modules.Report.Has(nm) ? Modules.Report[nm] : "未声明"
+            lv.Add("", nm, st, "modules\" nm ".ahk")
+        }
+        ; 目录里没注册的文件：一眼看出"我明明写了模块为什么不生效"
+        dir := A_ScriptDir . "\modules"
+        loop files, dir "\*.ahk" {
+            nm := RegExReplace(A_LoopFileName, "i)\.ahk$")
+            if (seen.Has(nm))
+                continue
+            lv.Add("", nm, "未加载", "modules\" A_LoopFileName)
+        }
     }
 
     static FillList() {
@@ -324,6 +483,87 @@ class SettingsGui {
         SettingsGui.Trace("combo=" ids.Length)
         SettingsGui.PickAction()
         SettingsGui.PickHotstring()
+    }
+
+    ; ---------- 页5 匹配 ----------
+    ; 命名空间从"实际绑定"里推：谁用了规则型 app（含 : 或 & 或对象），
+    ; 它的模块前缀就是命名空间（peek、explorer…）。这样加模块不用改面板。
+    static Ns := Map()        ; ns → 默认规则
+
+    static FillNamespaces() {
+        SettingsGui.Ns := Map()
+        for b in KB.Items {
+            app := b.App
+            isRule := IsObject(app) || InStr("" app, ":") || InStr("" app, "&")
+            if (!isRule)
+                continue
+            ns := SettingsGui.ModuleOf(b.Id)
+            if (ns = "" || SettingsGui.Ns.Has(ns))
+                continue
+            SettingsGui.Ns[ns] := IsObject(app) ? KB.AppSig(app) : "" app
+        }
+        for k, _ in MatchRules.All()
+            if (!SettingsGui.Ns.Has(k))
+                SettingsGui.Ns[k] := ""
+        names := []
+        for k, _ in SettingsGui.Ns
+            names.Push(k)
+        c := SettingsGui.MatchCombo
+        if (!c)
+            return
+        c.Delete()
+        c.Add(names)
+        if (names.Length)
+            c.Value := 1
+        SettingsGui.PickNs()
+    }
+
+    static PickNs(*) {
+        ns := SettingsGui.MatchCombo.Text
+        if (ns = "")
+            return
+        SettingsGui.MatchEdit.Value := MatchRules.Get(ns, SettingsGui.Ns.Has(ns) ? SettingsGui.Ns[ns] : "*")
+    }
+
+    static ExplainRule(*) {
+        rule := Trim(SettingsGui.MatchEdit.Value)
+        id := WindowIdentity.Of("A")
+        ; WindowIdentity.Of 返回 Map（不是带属性的对象），取值统一走 AppMatcher.Get(id, field)
+        head := Format("当前窗口：{}｜{}｜{}"
+            , AppMatcher.Get(id, "name"), AppMatcher.Get(id, "class")
+            , AppMatcher.Get(id, "title"))
+        body := AppMatcher.Text(rule, id)
+        SettingsGui.MatchText.Text := head "`n" body
+    }
+
+    static SaveRule(*) {
+        ns := SettingsGui.MatchCombo.Text
+        rule := Trim(SettingsGui.MatchEdit.Value)
+        if (ns = "") {
+            SettingsGui.Warn.Text := "先选一个命名空间"
+            return
+        }
+        MatchRules.Set(ns, rule)
+        SettingsGui.Warn.Text := "已写入 match.ini：" ns " = " rule "（Reload 后完全生效）"
+        Util.Log("设置台：匹配规则 " ns " = " rule)
+    }
+
+    ; ---------- 页6 窗口 ----------
+    static FillWinState() {
+        lv := SettingsGui.WinLV
+        if (!lv)
+            return
+        lv.Delete()
+        for r in WinState.List()
+            lv.Add("", r.Key, r.Rect, r.Max ? "是" : "", r.Mode, r.When)
+    }
+
+    static ClearWinState(*) {
+        if (MsgBox("清空所有窗口位置/模式记忆？（下次启动不再恢复）", "设置台", "YesNo Icon?") != "Yes")
+            return
+        WinState.Clear()
+        SettingsGui.FillWinState()
+        SettingsGui.Warn.Text := "窗口记忆已清空"
     }
 
     static ModuleOf(id) {

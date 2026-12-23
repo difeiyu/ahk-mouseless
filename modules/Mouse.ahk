@@ -1,10 +1,12 @@
-﻿; ============================================================
+; ============================================================
 ; modules/Mouse.ahk —— 用键盘控制鼠标（v1.2：移植 neo-mousekeys 的移动/滚轮/指示器）
 ;
 ; v1.4 改动：
 ;   进 mouse 改用 Alt+Space（Home 还给了文本编辑），退出仍是 Esc（End 也留）；
-;   静止 IdleHideSeconds 秒 → 光标换成 idle.cur（隐藏态），一动就显形；
-;   退出鼠标模式 → 光标留在隐藏态，鼠标一动立刻还原系统箭头（HideOnLeave）。
+;
+; v1.8.0：v1.4 的两个"隐藏光标"选项（IdleHideSeconds / HideOnLeave）删除，
+;   原因见文件末尾 v1.8.0 说明与 lib\Indicator.ahk 文件头 —— 用 idle.cur
+;   顶替系统光标本身就是"光标消失"的根因。
 ;
 ; 键位：hjkl 移动、Space 按住左键、f 左键、g 右键。v1.2 新增（都在鼠标模式内）：
 ;   u / n     滚轮上 / 下（按住连续滚）
@@ -17,20 +19,30 @@
 ;   2. 修饰键门控（Ctrl/Win 按住 → 当作没有方向，按键照常走系统）
 ;   3. 方向求和（hjkl 各自 ±1，正反同按自然为 0）
 ;   4. Model.Step：两个模型二选一（dll 时间积分 / ahk 旧模型）→ 位移
-;   5. Wheel.Step：档位 → 单位累加 → mouse_event
+;   5. Wheel.Step：档位 → 单位累加 → 投消息给前台窗口（v1.6.2，不再按指针派发）
 ;   6. 空闲计时：超时自动退出
+;
+; v1.8.0 删掉"隐藏态"（idle.cur / HideCursor / 一动就还原 的 120ms 轮询）：
+; 它把**系统**箭头和 I 形光标换成 idle.cur —— 实测那是个 7×7 的小圆点
+; （37/1024 像素），于是"光标消失"：只有系统解析光标的位置变圆点，应用自带
+; 光标的控件（Chromium 的手型等）照常显示，所以表现为"同一窗口里有的地方正常、
+; 有的地方没了"；又只靠轮询撤销，切窗口 / 键盘驱动移动任一条错过就永久挂着。
+; 详见 lib\Indicator.ahk 文件头的实测记录。
 ; ============================================================
 
 class Mouse {
     ; ---- 配置 ----
     static TickMs := 10
     static MoveMode := "Cursor"      ; Cursor = SetCursorPos / Send = MouseMove R
+    static Dbg := false              ; [Mouse] DragTrace=1：每帧写 mouse-trace.log
     static SlowFactor := 0.2
     static IdleSeconds := 30
     static SlowKey := "Shift"
     static ModPause := ["LCtrl", "RCtrl", "LWin", "RWin"]
-    static IdleHide := 0             ; 静止多少秒把光标换成隐藏态；0 = 不隐藏（v1.4.4 默认关）
-    static HideOnLeave := false      ; 退出时是否把光标留在隐藏态（v1.4.4 默认关：退出就是还原）
+    ; v1.8.3：进模式时把光标收进"作用的窗口"。指针已经在窗口客户区里就不动
+    ;（用户可能正是把指针放在了那个按钮上，别抢人家的位置）。
+    static CenterOnEnter := true
+    static CenterLog := ""           ; 上一次居中做了什么（自检/日志用）
 
     ; ---- 键位：只有一份（动作名 → 生效键名）----
     ; 以前这里是 9 个 static KeyXxx 字段，Declare 里再从 KB.Bind 的返回值一个个赋过去，
@@ -76,15 +88,11 @@ class Mouse {
     static TickCount := 0
     static LastTick := 0
     static LastMove := 0
+    static LastHealth := 0           ; v1.8.1：上一次"光标还在不在"检查的时刻
     static LeftHeld := false
     static RightHeld := false        ; 右键是否是我们按下的（v1.4.1：退出时不再盲发 RIGHTUP）
-    static Hidden := false           ; 光标当前是"隐藏态"（idle.cur）
-    static Watching := false         ; "鼠标一动就还原"监听是否在跑
-    static WatchX := 0
-    static WatchY := 0
     static EvLog := 0                ; 非 0 时把 Ev 的参数记进这里，不真发（自检用）
     static TickFn := (*) => Mouse.Tick()
-    static WatchFn := (*) => Mouse.WatchTick()
 
     ; ---- v1.4.5：最低层吞键（KeyGuard） ----
     static UseGuard := true
@@ -134,15 +142,21 @@ class Mouse {
     static Declare() {
         Mouse.TickMs := Mouse.ClampInt(Config.Num("Mouse", "TickMs", 10), 8, 33)
         Mouse.MoveMode := StrLower(Config.Get("Mouse", "MoveMode", "Cursor"))
+        Mouse.Dbg := Config.Bool("Mouse", "DragTrace", 0)
         Mouse.SlowFactor := Config.Num("Mouse", "SlowFactor", 0.2)
         Mouse.IdleSeconds := Config.Num("Mouse", "IdleSeconds", 30)
         Mouse.SlowKey := Config.Get("Mouse", "SlowKey", "Shift")
         Mouse.ModPause := Mouse.ParseMods(Config.List("Mouse", "ModPause", "Ctrl,Win"))
-        Mouse.IdleHide := Config.Num("Mouse", "IdleHideSeconds", 0)
-        Mouse.HideOnLeave := Config.Bool("Mouse", "HideOnLeave", 0)
+        ; v1.8.0：IdleHideSeconds / HideOnLeave 已删除。老配置里留着也无害，
+        ; 这里只是提醒一句，免得有人以为"我配了怎么不起作用"。
+        if (Config.Get("Mouse", "IdleHideSeconds", "0") != "0" || Config.Bool("Mouse", "HideOnLeave", 0))
+            Util.Log("配置提示：IdleHideSeconds / HideOnLeave 已在 v1.8.0 删除"
+                   . "（用 idle.cur 顶替系统光标就是“光标消失”的根因），配置里这两行可以删掉")
         ; v1.4.5：最低层吞键钩子（WH_KEYBOARD_LL）。设 0 就退回"纯热键吞键"，
         ; 万一哪天钩子和别的软件打架，这个是逃生门。
         Mouse.UseGuard := Config.Bool("Mouse", "GuardHook", 1)
+        ; v1.8.3：进模式自动把光标收进目标窗口（0 = 关掉，指针完全由用户负责）
+        Mouse.CenterOnEnter := Config.Bool("Mouse", "CenterOnEnter", 1)
 
         ; v1.4.6：位移模型二选一 —— dll（acc_model.dll，按时间积分、慢起步）
         ; 或 ahk（旧 neo 模型）。DLL 载入失败会自动退回 ahk，不会让模式失效。
@@ -157,7 +171,8 @@ class Mouse {
         Wheel.Configure(Config.Num("Mouse", "WheelNormal", 20)
                       , Config.Num("Mouse", "WheelSlow", 2)
                       , Config.Bool("Mouse", "WheelInertia", 1)
-                      , Config.Num("Mouse", "WheelDecay", 0.85))
+                      , Config.Num("Mouse", "WheelDecay", 0.85)
+                      , Config.Get("Mouse", "WheelTarget", "auto"))
 
         ; v1.4.4：默认**不再**在文本框里让位。
         ; 原来是 1（守卫 nottext）：在记事本 / 地址栏 / 任何输入框里按下 Alt+Space 时，
@@ -190,25 +205,32 @@ class Mouse {
                        , fn: (*) => Mouse.Leave()},
 
             ; ---- 移动：只吞键，真正位移由 Tick 读物理键完成 ----
-            left:       {key: "h", desc: "鼠标键模式：吞键（左）", mode: "mouse", shift: 1},
-            down:       {key: "j", desc: "鼠标键模式：吞键（下）", mode: "mouse", shift: 1},
-            up:         {key: "k", desc: "鼠标键模式：吞键（上）", mode: "mouse", shift: 1},
-            right:      {key: "l", desc: "鼠标键模式：吞键（右）", mode: "mouse", shift: 1},
+            left:       {key: "a", desc: "鼠标键模式：吞键（左）", mode: "mouse", shift: 1},
+            down:       {key: "s", desc: "鼠标键模式：吞键（下）", mode: "mouse", shift: 1},
+            up:         {key: "w", desc: "鼠标键模式：吞键（上）", mode: "mouse", shift: 1},
+            right:      {key: "d", desc: "鼠标键模式：吞键（右）", mode: "mouse", shift: 1},
 
             ; ---- 滚轮：同样只吞键 ----
-            wheelUp:    {key: "u", desc: "鼠标键模式：吞键（上滚）", mode: "mouse", shift: 1},
-            wheelDown:  {key: "n", desc: "鼠标键模式：吞键（下滚）", mode: "mouse", shift: 1},
-            wheelLeft:  {key: "y", desc: "鼠标键模式：吞键（左滚）", mode: "mouse", shift: 1},
-            wheelRight: {key: "i", desc: "鼠标键模式：吞键（右滚）", mode: "mouse", shift: 1},
+            wheelUp:    {key: "k", desc: "鼠标键模式：吞键（上滚）", mode: "mouse", shift: 1},
+            wheelDown:  {key: "j", desc: "鼠标键模式：吞键（下滚）", mode: "mouse", shift: 1},
+            wheelLeft:  {key: "h", desc: "鼠标键模式：吞键（左滚）", mode: "mouse", shift: 1},
+            wheelRight: {key: "l", desc: "鼠标键模式：吞键（右滚）", mode: "mouse", shift: 1},
 
             ; ---- 点击 ----
             leftDown:   {key: "Space", desc: "鼠标键模式：左键按下", mode: "mouse"
                        , fn: (*) => Mouse.LeftDown()
                        , up: (*) => Mouse.LeftUp(), upDesc: "鼠标键模式：左键松开"},
-            click:      {key: "f", desc: "鼠标键模式：左键单击", mode: "mouse"
+            click:      {key: "i", desc: "鼠标键模式：左键单击", mode: "mouse"
                        , fn: (*) => Mouse.LeftClick()},
-            rightClick: {key: "g", desc: "鼠标键模式：右键单击", mode: "mouse"
+            rightClick: {key: "o", desc: "鼠标键模式：右键单击", mode: "mouse"
                        , fn: (*) => Mouse.RightClick()},
+            ; ---- v1.7.0（T7）：抓窗口 ----
+            ; p 抓住当前窗口，之后 hjkl/wasd 移动的是光标，窗口按抓住时的偏移跟着走，
+            ; 再按 p 放下。最大化窗口会先自动还原。
+            drag:       {key: "p", desc: "鼠标键模式：抓住/放下窗口（p）", mode: "mouse"
+                       , fn: (*) => Mouse.DragToggle()},
+            copy:       {key: "y", desc: "鼠标键模式：发送Ctrl+c", mode: "mouse"
+                       , fn: (*) => Mouse.GetCopy()},
         }
 
         ; 全模态模式里没绑的裸键必须"什么也不做"：Modal=1 只拦得住别的模块的
@@ -225,6 +247,9 @@ class Mouse {
         ; 之后 Tick / WheelDir / ClearKeys / 测试全部走 Mouse.Key(name)，不再有第二份字段。
         Mouse.Binds := KB.Bind("mouse", {}, tbl)
         Mouse.K := Mouse.Binds
+
+        ; 切回这个窗口时，Core 用这个入口把 mouse 模式恢复回来
+        Modes.SetResume("mouse", () => Mouse.Enter())
 
         ; ---- v1.4.5：算出"钩子要吞的键" ----
         ; Block：纯吞键（移动 / 滚轮 / 补吞的字母数字）→ 按下就在钩子里扔掉，
@@ -281,6 +306,58 @@ class Mouse {
         Modes.OnLeave("mouse", (*) => Mouse.Leave())
     }
 
+    static GetCopy() {
+        Send("^{c}")
+        Util.Tip("复杂成功!")
+    }
+
+    ; ---------- 进模式：把光标收进"作用的窗口" ----------
+    ; 用户要的行为：进 mouse 模式时，如果指针不在当前作用的窗口里，就把它放到窗口中心；
+    ; 已经在窗口里就什么都不做（不要抢用户刚放好的位置）。
+    ;
+    ; 判定用**客户区**（WinGetClientPos），不用窗口矩形：标题栏/边框那一条不是"能用
+    ; 鼠标操作的地方"，指针停在标题栏上算"不在里面"，会被收进中心 —— 这正是想要的。
+    ; 目标是 WindowIdentity.Effective()，不是裸 WinActive：托盘溢出窗那类"前台不换"的
+    ; 外壳弹层，用它才认得出真正的操作对象。
+    ;
+    ; 坐标系（2026-12-23 真机实测，别再靠猜）：本进程里 `WinGetClientPos` / `DllCall("GetCursorPos")`
+    ; / `DllCall("SetCursorPos")` 是**同一套坐标**，三方 1:1 对应 —— 客户区 280,64 1182x782 的
+    ; 中心算出 871,455，设完之后 GetCursorPos 与 GetPhysicalCursorPos 都读到 871,455。所以这里
+    ; 直接传，不要乘 1.25。
+    ; 坑在**外部验证**：PowerShell 那边读到的光标是 0.8× 的虚拟化坐标（它自己的 DPI 感知不同），
+    ; 用 PS 去核对会得出"偏到左上角 80%"的假结论。要验就用同一个 AHK 进程读。
+    static SnapToWindow() {
+        Mouse.CenterLog := ""
+        h := WindowIdentity.Effective()
+        if (!h || !WinExist("ahk_id " h))
+            return false
+        ; 自己的窗口（设置台、提示条、ModeBar）永远不是"作用的窗口"
+        try {
+            if (WinGetPID("ahk_id " h) = ProcessExist())
+                return false
+        }
+        cx := 0, cy := 0, cw := 0, ch := 0
+        try WinGetClientPos(&cx, &cy, &cw, &ch, "ahk_id " h)
+        if (cw <= 0 || ch <= 0)
+            try WinGetPos(&cx, &cy, &cw, &ch, "ahk_id " h)   ; 最小化时客户区是 0
+        if (cw <= 0 || ch <= 0) {
+            Mouse.CenterLog := "目标窗口没有可用矩形，跳过"
+            return false
+        }
+        p := Mouse.CursorXY()
+        if (p.X >= cx && p.X < cx + cw && p.Y >= cy && p.Y < cy + ch) {
+            Mouse.CenterLog := "已经在窗口内（" p.X "," p.Y "），跳过"
+            return false
+        }
+        tx := cx + cw // 2
+        ty := cy + ch // 2
+        DllCall("SetCursorPos", "Int", tx, "Int", ty)
+        Mouse.LastMove := A_TickCount
+        Mouse.CenterLog := "光标 " p.X "," p.Y " 不在窗口 " cx "," cy " " cw "x" ch " 内 → 居中到 " tx "," ty
+        try Util.Log("鼠标模式：" Mouse.CenterLog)
+        return true
+    }
+
     ; ---------- 模式切换 ----------
     static Enter(*) {
         if (Modes.Current = "mouse")
@@ -293,24 +370,49 @@ class Mouse {
         Mouse.LeftHeld := false
         Mouse.LastTick := A_TickCount
         Mouse.LastMove := A_TickCount
-        Mouse.StopWatch()               ; 退出时挂的"一动就还原"监听，回来就撤掉
-        Mouse.Hidden := false
         Mouse.LeftHeld := false
         Mouse.RightHeld := false
-        Modes.Current := "mouse"
+        Modes.Enter("mouse")            ; v1.6：状态 + 派发 enter 钩子 + 订阅窗口事件
         ModeBar.Hide()
-        Indicator.Set("main")
+        ; v1.8.3：把光标收进"作用的窗口"（已在里面就不动）。放在皮肤之前：
+        ; 某些应用在指针移入时会按位置换系统光标，先落位再上皮肤，少一次来回。
+        if (Mouse.CenterOnEnter)
+            try Mouse.SnapToWindow()
+        ; v1.8.0：**强制**重注入皮肤（Indicator.Skin），不比较"我们记的状态"。
+        ; 这条路上来的人可能是：第一次进、切窗口恢复、托盘唤起、刚从崩溃里爬回来，
+        ; 系统光标里现在挂着什么都不确定；重注入一次才是确定的。
+        useBefore := Indicator.Use
+        if (useBefore && !Indicator.Skin("main"))
+            Util.Log("警告：进入鼠标模式时皮肤没换上，已还原系统光标（不会留半截光标）")
         ; v1.4.5：进模式就挂最低层吞键钩子（挡"按住/hold 漏原始字母"）
-        Mouse.Guard := Mouse.UseGuard ? KeyGuard.Start(Mouse.GuardBlock, Mouse.GuardWatch) : false
-        if (Mouse.UseGuard && !Mouse.Guard)
+        ; v1.7.0（T3）：吞键总开关关掉时干脆不装钩子（用户明确要"不吞键"）
+        Mouse.Guard := (Mouse.UseGuard && SwallowLog.Master)
+                     ? KeyGuard.Start(Mouse.GuardBlock, Mouse.GuardWatch) : false
+        if (Mouse.UseGuard && SwallowLog.Master && !Mouse.Guard)
             Util.Log("警告：KeyGuard 钩子安装失败，退回纯热键吞键（可能漏键）")
-        Modes.Watch()                   ; 切窗口就自动退出（v1.4.5）
         if (!Mouse.Running) {
             Mouse.Running := true
             SetTimer(Mouse.TickFn, Mouse.TickMs)
         }
         Util.Log("进入鼠标键模式")
-        Util.Tip("鼠标键模式：hjkl 移动 / unyi 滚动 / Shift 慢速 / Space 拖动 / f 左键 / g 右键 / Alt+Space 或 Esc 退出", 2200)
+        ; v1.8.2：提示文字以前是手写的（hjkl / unyi / f,g），改键或改默认键之后
+        ; 它就成了"最容易信、也最容易过期"的一份键位表 —— 用户正是按它按键然后
+        ; 发现"键位偏移"。现在按**生效键位**拼，永远跟着 Mouse.K 走。
+        Util.Tip(Mouse.TipText(), 2400)
+    }
+
+    ; 提示条上的键位：一个都不手写，全部取 KB.Bind 返回的生效键名
+    static TipText() {
+        ; 取键必须容忍"表里没有"：测试/局部装配会用 SetKeys 只塞几个名字
+        ; （如 dragwin 只给移动键），直接 k["click"] 会抛 "no value" 并弹错误框。
+        return "鼠标键模式：" Mouse.TipKey("left") Mouse.TipKey("down") Mouse.TipKey("up") Mouse.TipKey("right") " 移动 / "
+             . Mouse.TipKey("wheelUp") Mouse.TipKey("wheelDown") " 滚动 / Shift 慢速 / "
+             . Mouse.TipKey("leftDown") " 按住=左键 / " Mouse.TipKey("click") "/" Mouse.TipKey("rightClick") " 左右键 / "
+             . Mouse.TipKey("drag") " 搬窗口 / Esc 退出"
+    }
+    static TipKey(name) {
+        k := Mouse.K
+        return (IsObject(k) && k.Has(name)) ? k[name] : ""
     }
 
     static Leave(*) {
@@ -318,71 +420,23 @@ class Mouse {
             return
         SetTimer(Mouse.TickFn, 0)
         Mouse.Running := false
+        DragWin.End()                    ; v1.7.0：退出模式一定要"放下"窗口，不留拖拽态
         Mouse.VX := 0
         Mouse.VY := 0
         stuck := KeyGuard.DownNames()    ; 必须在 Stop 之前取：Stop 会清空按下集
         KeyGuard.Stop()                 ; 先摘钩子，后面的 Send / 点击才不受影响
-        Modes.Unwatch()
         Mouse.Release()
         Mouse.ClearKeys(stuck)
         Model.Reset()
         Wheel.Reset()
-        Mouse.StopWatch()
-        Modes.Current := "base"
-        Mouse.Hidden := false
-        ; v1.4.4：退出就还原系统光标（用户口径："离开鼠标模式后没有状态指示器"）。
-        ; 想要 neo 那种"退出后留一个未活动隐藏态"的，把 [Mouse] HideOnLeave 设 1。
-        if (Mouse.HideOnLeave)
-            Mouse.HideCursor()          ; 留在"未活动久了"的隐藏态
-        else
-            Indicator.Restore()
+        Modes.Leave()
+        ; v1.8.0：退出一律还原系统光标（幂等，不看 Active）。
+        ; 以前这里可以配 HideOnLeave=1 留一个 idle.cur 的"隐藏态"——
+        ; 那是个 7×7 小圆点，顶替的是**系统**箭头/I 形光标，看着就是"光标没了"，
+        ; 而且只靠 120ms 轮询撤销，切窗口/键盘移动任一条错过就永久挂着。
+        Indicator.Restore()
         Util.Log("退出鼠标键模式")
         Util.Tip(0, 0)
-    }
-
-    ; ---------- 隐藏态（neo 的 idle.cur） ----------
-    ; 透明光标出现后，鼠标一动（物理鼠标或键盘驱动）就还原：
-    ;   · 在鼠标模式里 → 还原成 main（模式还在，皮肤该是这个）
-    ;   · 已经退出     → 还原成系统箭头（这才是"未活动久了"的样子）
-    ; 所以不存在"光标找不到了"的情况。
-    static HideCursor(watch := true) {
-        if (!Indicator.Use)
-            return
-        Indicator.Set("idle")           ; 已经是 idle 就是空操作（Set 会返回 0，所以下面看状态不看返回值）
-        if (Indicator.Cur != "idle")
-            return Indicator.Restore()  ; 换不上（缺 idle.cur 之类）就别留个透明光标
-        Mouse.Hidden := true
-        if (!watch)
-            return
-        pt := Mouse.CursorXY()
-        Mouse.WatchX := pt.X
-        Mouse.WatchY := pt.Y
-        if (!Mouse.Watching) {
-            Mouse.Watching := true
-            SetTimer(Mouse.WatchFn, 120)
-        }
-    }
-
-    static WatchTick(*) {
-        if (!Mouse.Hidden)
-            return Mouse.StopWatch()
-        pt := Mouse.CursorXY()
-        if (pt.X = Mouse.WatchX && pt.Y = Mouse.WatchY)
-            return
-        Mouse.StopWatch()
-        Mouse.Hidden := false
-        if (Modes.Current = "mouse")
-            Indicator.Set("main")
-        else
-            Indicator.Restore()
-        Util.Log("鼠标移动，光标已还原")
-    }
-
-    static StopWatch(*) {
-        if (!Mouse.Watching)
-            return
-        SetTimer(Mouse.WatchFn, 0)
-        Mouse.Watching := false
     }
 
     static CursorXY() {
@@ -434,6 +488,15 @@ class Mouse {
         if (dt > 100)                 ; 被系统挂起过，别让它一次跳很远
             dt := 100
 
+        ; v1.8.1：光标自愈看门狗（200ms 一次，代价 = 1 次 GetCursorInfo）。
+        ; 用户实测：① Windows/应用把光标藏起来后进鼠标模式 —— 光标一直不出现；
+        ; ② Chromium 类应用某些控件上光标"消失"（句柄被我们换系统光标时销毁了）。
+        ; 两种都在 Indicator.Heal() 里治，这里只负责按节奏看一眼。
+        if (now - Mouse.LastHealth > 200) {
+            Mouse.LastHealth := now
+            Indicator.Heal("鼠标模式")
+        }
+
         ; 全局让位（config 排除名单）：不动、不滚，交给系统
         if (!Apps.Excluded()) {
             ; 左键自愈：物理键已经抬起，但我们没收到 Up 事件 → 主动抬
@@ -463,23 +526,26 @@ class Mouse {
             Mouse.VX := d.X
             Mouse.VY := d.Y
             if (d.X != 0 || d.Y != 0) {
-                if (Mouse.Hidden) {                  ; 一动就把光标显出来
-                    Mouse.Hidden := false
-                    Indicator.Set("main")
-                }
                 Mouse.MoveBy(d.X, d.Y)
                 Mouse.LastMove := now
+                if (Mouse.Dbg) {
+                    p := Mouse.CursorXY()   ; v1.7.2：以前写成 Mouse.Pos()（不存在），
+                                            ; 一开 DragTrace 就抛错弹框，模式当场卡死
+                    try FileAppend(A_TickCount "`tdt=" dt "`tdir=" dirX "," dirY "`td=" d.X "," d.Y
+                                 . "`tcursor=" p.X "," p.Y "`tmode=" Mouse.MoveMode
+                                 . "`tdrag=" (DragWin.Active ? 1 : 0) "`n"
+                                 , A_ScriptDir . "\mouse-trace.log", "UTF-8")
+                }
             }
 
             Wheel.Step(dt, Mouse.WheelDir(gated), slow, gated)
             if (Wheel.Busy())
                 Mouse.LastMove := now
-        }
 
-        ; 静止超时 → 换成隐藏态（neo 的 HideCursorAfterSeconds）；
-        ; 监听照开：真鼠标一动就还原，否则模式里光标会"消失到下一次按键"
-        if (Mouse.IdleHide > 0 && !Mouse.Hidden && now - Mouse.LastMove > Mouse.IdleHide * 1000)
-            Mouse.HideCursor(true)
+            ; v1.7.0（T7）：抓住窗口时，窗口跟着光标走（光标由上面的模型驱动）
+            if (DragWin.Active)
+                DragWin.Step()
+        }
 
         ; 空闲自动退出（M18）
         if (Mouse.IdleSeconds > 0 && now - Mouse.LastMove > Mouse.IdleSeconds * 1000) {
@@ -552,6 +618,32 @@ class Mouse {
 
     static ClampInt(v, lo, hi) => (v < lo) ? lo : (v > hi ? hi : v)
 
+    ; ---------- v1.7.0（T7）：抓窗口 ----------
+    static DragToggle(*) {
+        if (DragWin.Active) {
+            DragWin.End()
+            Util.Tip("已放下窗口", 900)
+            if (Modes.Current = "mouse")
+                Indicator.Set("main")
+            return
+        }
+        if (!DragWin.Toggle())
+            return
+        Indicator.Set("hold")
+        Util.Tip("抓住窗口：hjkl/wasd 移动，再按 p 放下", 1600)
+    }
+
+    ; ---------- 点击前记下目标窗口（v1.7.0，T6） ----------
+    ; 鼠标模式里点别人的窗口 → 前台变了 → "切窗口回 base"会把刚点进去的窗口踢出模式，
+    ; 用户点一下就得重进一次。这里在**点击之前**把光标下的顶层窗口交给 Modes 记账，
+    ; 焦点真落过去时 Modes.OnFocus 会把这个窗口的记忆写成 mouse，于是自动恢复。
+    ; 自检/EvLog 模式不记（那里没真点击）。
+    static Aim(*) {
+        if (App.DryRun || Modes.Current != "mouse")
+            return
+        try Modes.ClickWindow("mouse")
+    }
+
     ; ---------- 按键发送 ----------
     ; 保留 mouse_event：游戏里比 SendInput 的兼容性更好。
     ; EvLog 非 0 时只记账不真发（自检里要断言"退出时到底发了什么"）。
@@ -565,6 +657,7 @@ class Mouse {
     }
 
     static LeftDown(*) {
+        Mouse.Aim()                  ; v1.7.0（T6）：先记下"要点到哪个窗口"
         Mouse.Ev(0x0002)
         Mouse.LeftHeld := true
         Indicator.Set("hold")
@@ -579,12 +672,12 @@ class Mouse {
             Mouse.Ev(0x0004)
         Mouse.LeftHeld := false
         if (Modes.Current = "mouse") {
-            Mouse.Hidden := false
             Indicator.Set("main")
         }
     }
 
     static RightDown(*) {
+        Mouse.Aim()
         Mouse.Ev(0x0008)
         Mouse.RightHeld := true
     }
@@ -631,11 +724,16 @@ class Mouse {
         Mouse.VY := 0
         stuck := KeyGuard.DownNames()
         KeyGuard.Stop()
-        Modes.Unwatch()
         Mouse.Release()
         Mouse.ClearKeys(stuck)
-        Mouse.StopWatch()
-        Mouse.Hidden := false
         Indicator.Restore()
+        ; v1.8.0：**必须显式 return 0**。
+        ; OnExit 回调返回非 0 = 取消退出（WinState/SwallowLog 里已经踩过一次）；
+        ; Indicator.Restore() 现在恒返回 1（v1.8.0 起它不再看 Active 早退），
+        ; 直接把它当返回值会让脚本永远退不掉 —— 实测 cursor.ahk / focus.ahk
+        ; 就是在这里卡住，被 run-suite 判成 180s 超时。
+        return 0
     }
 }
+; v1.7.0：自注册（Core 不再手写 Declare 清单）
+Modules.Register(Mouse)

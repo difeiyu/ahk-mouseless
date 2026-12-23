@@ -4,7 +4,7 @@
 ; 模型本身是 rs\acc_model.rs，由 rs\src\lib.rs 包成 C ABI。
 ; 它内部按**真实经过的时间**积分，所以和 TickMs 无关：
 ;   起步从 0 速度开始 → 慢慢加速 → 封顶 MaxSpeed
-; 这就是用户说的"像 Windows 增强指针精度"的手感
+; 这就是用户说的"像 Windows 增强指针精度"的手感（neo 那套是一上来就 400px/s）。
 ;
 ; 和 AHK 模型的三处差异，都在这里吸收掉：
 ;   1) 它没有"初始速度"：松手就是 0，下次按从头加速（StopOnRelease=1 时）
@@ -16,7 +16,7 @@
 ; 失败就抛给 Model.Init 处理：DLL 不在、位数不对、导出找不到，一律
 ; Ready=false，Model 自动退回 Motion（旧模型），不会让鼠标模式整体失效。
 ;
-; 实测坑（务必保留 LoadLibrary 那行）：
+; v1.4.6 实测坑（务必保留 LoadLibrary 那行）：
 ;   AHK 的 DllCall("x.dll\func") **路径形式**会在调用返回后把 DLL 卸掉，
 ;   函数返回的指针（比如 acc_version 的字符串常量）立刻悬空 ——
 ;   接着 StrGet/NumGet 就是 "Critical Error: Invalid memory read/write"，

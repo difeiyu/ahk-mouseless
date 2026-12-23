@@ -1,6 +1,7 @@
-﻿; ============================================================
-; modules/Vim.ahk —— normal / visual 两个模式
+; ============================================================
+; modules/Vim.ahk —— normal / visual 两个模式（v1.4.1）
 ;
+; 只做"符号层的 vim 键"：不管资源管理器、不做计数（5j）、不做 f/t、
 ; 不模拟剪贴板取词。模式切换全靠热键，没有任何自动判断：
 ;     Ctrl+[   → 进 normal（在 normal / visual 里按 = 回主模式，等于 vim 的 Ctrl+[）
 ;     Esc      → normal 回主模式；visual 回 normal
@@ -26,6 +27,7 @@
 
 class Vim {
     static Dir := ""                 ; left / right / up / down：visual 里 Esc 靠它决定往哪边收
+    static SelPre := 120             ; 发 Shift 之前先等一下（毫秒）
     static Redo := "^+z"
     static Bar := true               ; 顶部模式条（[Vim] ModeBar）
     static Binds := 0
@@ -82,28 +84,30 @@ class Vim {
             append:     {key: "a", desc: "normal：a 右一格后回主模式", fn: (*) => Vim.Edit("{Right}")},
             insertHome: {key: "I", desc: "normal：I 到行首后回主模式", fn: (*) => Vim.Edit("{Home}")},
             appendEnd:  {key: "A", desc: "normal：A 到行尾后回主模式", fn: (*) => Vim.Edit("{End}")},
-            openBelow:  {key: "o", desc: "normal：o 下方开路后回主模式（Shift+Enter）", fn: (*) => Vim.Edit("{End}+{Enter}")},
-            openAbove:  {key: "O", desc: "normal：O 上方开路后回主模式（Shift+Enter）", fn: (*) => Vim.Edit("{Home}+{Enter}{Up}")},
-            changeEnd:  {key: "C", desc: "normal：C 剪切到行尾后回主模式", fn: (*) => Vim.Edit("+{End}^x")},
+            openBelow:  {key: "o", desc: "normal：o 下方开路后回主模式（Shift+Enter）", fn: (*) => Vim.OpenBelow()},
+            openAbove:  {key: "O", desc: "normal：O 上方开路后回主模式（Shift+Enter）", fn: (*) => Vim.OpenAbove()},
+            changeEnd:  {key: "C", desc: "normal：C 剪切到行尾后回主模式", fn: (*) => Vim.ChangeEnd()},
 
             ; 进 visual（只能从这里进，没有别的入口）
-            visual:     {key: "v", desc: "normal：进 visual（按字符）", fn: (*) => Vim.Visual("")},
-            visualLine: {key: "V", desc: "normal：进 visual（整行）", fn: (*) => Vim.Visual("{Home}+{End}", "right")},
+            visual:     {key: "v", desc: "normal：进 visual（按字符）", fn: (*) => Vim.VisualChar()},
+            visualLine: {key: "V", desc: "normal：进 visual（整行）", fn: (*) => Vim.VisualLine()},
         }
 
         ; ---- visual：同一套移动，只是每个动作带 +（不真按 Shift） ----
         visual := {
-            left:       {key: "h", desc: "visual：左选一格", fn: (*) => Vim.Go("+{Left}", "left")},
-            down:       {key: "j", desc: "visual：下选一行", fn: (*) => Vim.Go("+{Down}", "down")},
-            up:         {key: "k", desc: "visual：上选一行", fn: (*) => Vim.Go("+{Up}", "up")},
-            right:      {key: "l", desc: "visual：右选一格", fn: (*) => Vim.Go("+{Right}", "right")},
-            wordRight:  {key: "w", desc: "visual：选到下一个词首", fn: (*) => Vim.Go("+^{Right}", "right")},
-            wordEnd:    {key: "e", desc: "visual：选到词尾", fn: (*) => Vim.Go("+^{Right}+{Left}", "right")},
-            wordLeft:   {key: "b", desc: "visual：选到上一个词首", fn: (*) => Vim.Go("+^{Left}", "left")},
+            left:       {key: "h", desc: "visual：左选一格", fn: (*) => Vim.Sel("{Left}", "left")},
+            down:       {key: "j", desc: "visual：下选一行", fn: (*) => Vim.Sel("{Down}", "down")},
+            up:         {key: "k", desc: "visual：上选一行", fn: (*) => Vim.Sel("{Up}", "up")},
+            right:      {key: "l", desc: "visual：右选一格", fn: (*) => Vim.Sel("{Right}", "right")},
+            wordRight:  {key: "w", desc: "visual：选到下一个词首", fn: (*) => Vim.Sel("^{Right}", "right")},
+            ; 多段 spec 要**每段自己带 +**：`Send("+^{Right}{Left}")` 里的 + 只作用于
+            ; 紧随其后的 {Right}，后面的 {Left} 是裸的，会把刚选中的一段收掉。
+            wordEnd:    {key: "e", desc: "visual：选到词尾", fn: (*) => Vim.Sel("^{Right}+{Left}", "right")},
+            wordLeft:   {key: "b", desc: "visual：选到上一个词首", fn: (*) => Vim.Sel("^{Left}", "left")},
             ; 行首 / 行尾一定要带 dir：Vim.Collapse 靠"最后一次移动的反方向"收选区，
             ; 不带的话 0/$/H/L 之后按 Esc（或 y 之后的自动收）就收不掉选区
-            lineStart:  {key: "0|H", desc: "visual：选到行首（0 或 H）", fn: (*) => Vim.Go("+{Home}", "left")},
-            lineEnd:    {key: "+4|+L", desc: "visual：选到行尾（$ 或 L）", fn: (*) => Vim.Go("+{End}", "right")},
+            lineStart:  {key: "0|H", desc: "visual：选到行首（0 或 H）", fn: (*) => Vim.Sel("{Home}", "left")},
+            lineEnd:    {key: "+4|+L", desc: "visual：选到行尾（$ 或 L）", fn: (*) => Vim.Sel("{End}", "right")},
             yank:       {key: "y", desc: "visual：复制选区后回 normal", fn: (*) => Vim.VisualYank()},
             cut:        {key: "x", desc: "visual：剪切选区后回 normal", fn: (*) => Vim.VisualCut()},
             cancel:     {key: "Esc", desc: "visual：取消选区回 normal", fn: (*) => Vim.VisualEsc()},
@@ -120,6 +124,9 @@ class Vim {
 
         Vim.Binds := KB.Bind("vim", {mode: "normal"}, normal)
         Vim.VisualBinds := KB.Bind("vim.visual", {mode: "visual"}, visual)
+
+        ; 切回这个窗口时，Core 用这个入口把 normal 恢复回来
+        Modes.SetResume("normal", () => Vim.Enter())
     }
 
     ; ---------- 模式切换（全部由热键驱动，没有任何自动判断） ----------
@@ -127,9 +134,8 @@ class Vim {
         if (Modes.Current = "normal" || Modes.Current = "visual" || Modes.Current = "mouse")
             return
         Vim.Reset()
-        Modes.Current := "normal"
+        Modes.Enter("normal")
         Vim.ShowBar("normal")
-        Modes.Watch()                   ; v1.4.5：切窗口就自动回主模式
         Util.Log("进入 normal 模式")
         Util.Tip("normal：hjkl 移动 / H L 行首行尾 / v 或 V 进 visual / Esc 回主模式", 1600)
     }
@@ -145,9 +151,8 @@ class Vim {
         if (Modes.Current != "normal" && Modes.Current != "visual")
             return
         Vim.Reset()
-        Modes.Current := "base"
+        Modes.Leave()
         ModeBar.Hide()
-        Modes.Unwatch()
         Util.Log("离开 normal/visual，回主模式")
         Util.Tip(0, 0)
     }
@@ -155,19 +160,47 @@ class Vim {
     static Visual(sel := "", dir := "") {
         if (sel != "")
             Send(sel)
+        Vim.BeginVisual(dir)
+    }
+
+    ; v（按字符进 visual）：**不预选**——vim 里 v 只是"开始选区"，光标不动，
+    ; 第一下移动（h/j/k/l/w/e/b/0/$）才决定选中哪一段。预选一格会让后面所有
+    ; 移动都偏一位，也会让"v 之后直接 y"复制到意料之外的东西。
+    static VisualChar(*) {
+        Vim.BeginVisual("")
+    }
+
+    ; V（整行进 visual）：Home 先回行首，再选到行尾
+    static VisualLine(*) {
+        Send("{Home}")
+        Sleep(20)
+        Vim.Sel("{End}", "right")
+        Vim.BeginVisual("right")
+    }
+
+    static BeginVisual(dir := "") {
         Vim.Reset()
         if (dir != "")
             Vim.Dir := dir
-        Modes.Current := "visual"
+        Modes.Enter("visual")
         Vim.ShowBar("visual")
-        Modes.Watch()
         Util.Log("进入 visual 模式")
         Util.Tip("visual：hjkl web 选区 / H L 到行首行尾 / y 复制 / x 剪切 / Esc 取消", 1600)
     }
 
+    ; ---- 选区：一次性把 Shift 带在 Send 里 ----
+    ; 就用最朴素的 `Send("+" spec)`。本模块**不认**任何具体程序（没有 WT / mark
+    ; 之类的判断），选中得成不成是前台编辑器自己的事。
+    static Sel(spec, dir := "") {
+        if (dir != "")
+            Vim.Dir := dir
+        Sleep(Vim.SelPre)                 ; 让上一步的按键（比如 V 里的 Home）先落地
+        Send("+" spec)
+    }
+
     static LeaveVisual(*) {
         Vim.Reset()
-        Modes.Current := "normal"
+        Modes.To("normal", "vis-exit")     ; visual → normal：两个模式的钩子都会收到（ctx.from 区分）
         Vim.ShowBar("normal")
         Util.Tip(0, 0)
     }
@@ -204,7 +237,37 @@ class Vim {
         Vim.Leave()
     }
 
-    static YankLine(*) => Send("{Home}+{End}^c{Left}")
+    ; o / O：Shift+Enter 也要显式按（否则输入法吞掉 Shift，变成普通回车）
+    static OpenBelow(*) {
+        Send("{End}")
+        Sleep(20)
+        Vim.Sel("{Enter}")
+        Vim.Leave()
+    }
+
+    static OpenAbove(*) {
+        Send("{Home}")
+        Sleep(20)
+        Vim.Sel("{Enter}")
+        Send("{Up}")
+        Vim.Leave()
+    }
+
+    ; C：选到行尾再剪
+    static ChangeEnd(*) {
+        Vim.Sel("{End}", "right")
+        Send("^x")
+        Vim.Leave()
+    }
+
+    ; normal 的 y：整行复制
+    static YankLine(*) {
+        Send("{Home}")
+        Sleep(20)
+        Vim.Sel("{End}", "right")
+        Send("^c")
+        Send("{Left}")              ; 复制不改变选区，把光标收回行首
+    }
 
     static RedoNow(*) {
         Send(Vim.Redo = "" ? "^+z" : Vim.Redo)
@@ -213,12 +276,12 @@ class Vim {
     ; ---------- visual 收尾 ----------
     static VisualYank(*) {
         Send("^c")
-        Vim.Collapse()                  ; 复制不改变选区，得自己收
+        Vim.Collapse()              ; 复制不改变选区，得自己收
         Vim.LeaveVisual()
     }
 
     static VisualCut(*) {
-        Send("^x")                      ; 剪切会自己收掉选区，不用 Collapse
+        Send("^x")                  ; 剪切会自己收掉选区，不用 Collapse
         Vim.LeaveVisual()
     }
 
@@ -240,3 +303,5 @@ class Vim {
         }
     }
 }
+; v1.7.0：自注册（Core 不再手写 Declare 清单）
+Modules.Register(Vim)

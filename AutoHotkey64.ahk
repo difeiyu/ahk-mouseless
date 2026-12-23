@@ -1,4 +1,4 @@
-﻿#Requires AutoHotkey v2.0
+#Requires AutoHotkey v2.0
 #SingleInstance Force
 #Warn VarUnset, OutputDebug
 
@@ -18,13 +18,18 @@ SetTitleMatchMode 2
 #Include lib\Motion.ahk
 #Include lib\Wheel.ahk
 #Include lib\Indicator.ahk
+#Include lib\CaretMarker.ahk
 #Include modules\Text.ahk
 #Include modules\Nav.ahk
 #Include modules\Vim.ahk
+#Include modules\WtMark.ahk
 #Include modules\Explorer.ahk
 #Include modules\Mouse.ahk
 #Include modules\Desktop.ahk
 #Include modules\Ime.ahk
+#Include modules\Caret.ahk
+#Include modules\Tray.ahk
+#Include modules\powertoys-peek.ahk
 #Include lib\SettingsGui.ahk
 
 ; 托盘单击 = 打开设置台（用户选定）；双击保持 AHK 默认行为

@@ -1,4 +1,4 @@
-﻿; ============================================================
+; ============================================================
 ; modules/Explorer.ahk —— 资源管理器 vim 化（仅 explorer 生效）
 ;
 ; ^H / ^L 走 UIA
@@ -17,11 +17,13 @@ class Explorer {
     static Shell := 0
     static Binds := 0
 
+    static DefaultRule => "exe:explorer.exe&class:CabinetWClass"
+    static Rule() => MatchRules.Get("explorer", Explorer.DefaultRule)
+
     static Declare() {
         Explorer.GGMs := Config.Num("Explorer", "GGTimeout", 300)
-
         ; 表头 {app:"explorer"} 对本模块所有键生效：只在这个程序里应答
-        Explorer.Binds := KB.Bind("explorer", {app: "explorer"}, {
+        Explorer.Binds := KB.Bind("explorer", {app: Explorer.Rule()}, {
             tabPane:   {key: "Tab", desc: "Tab→F6 循环切换窗格",  fn: (*) => Explorer.OnTab()},
             next:      {key: "j",   desc: "下移一项 / 或输入 j",   fn: (*) => Explorer.OnJ()},
             prev:      {key: "k",   desc: "上移一项 / 或输入 k",   fn: (*) => Explorer.OnK()},
@@ -31,10 +33,74 @@ class Explorer {
             last:      {key: "+g",  desc: "G 跳到末项",            fn: (*) => Explorer.OnGBig()},
             focusNav:  {key: "^H",  desc: "聚焦导航窗格",          fn: (*) => Explorer.FocusNav()},
             focusList: {key: "^L",  desc: "聚焦文件列表",          fn: (*) => Explorer.FocusList()},
+            back:      {key: "^o",  desc: "返回之前的文件夹",      fn: (*) => Explorer.OnBack()},
+            forward:   {key: "^i",  desc: "前进之前的文件夹",      fn: (*) => Explorer.Onforward()},
+            center:    {key: "z",   desc: "将选中的文件居中显示",   fn: (*) => Explorer.focusCenter()},
+            ; v1.8.3：这一行原来写成
+            ;     menu: {key:"o", desc:"打开菜单", SendInput("{AppsKey}")}
+            ; 少了 "fn:" —— AHK v2 的对象字面量里出现裸表达式是**语法错误**
+            ; （"Missing propertyname: in object literal."），整个脚本 exit=2 起不来。
+            ; 表现成"按 o 没反应"其实更糟：那份脚本根本没在跑，用户按的是上一个常驻实例。
+            ; fn 必须是闭包：写成 fn: SendInput("{AppsKey}") 会在声明那一刻就按一次。
+            menu:      {key: "o",   desc: "打开菜单（同 Shift+F10）", fn: (*) => Explorer.OnMenu()}
         })
     }
 
+
+    static CountRenderedItems(hwndExplorer) {
+        ; 获取文件列表容器（UIA 中通常为 List 控件）
+        listView := UIA.ElementFromHandle(hwndExplorer)
+        if !listView
+            return 0
+        
+        ; 统计当前 UIA 树中存在的 ListItem 数量
+        count := 0
+        try {
+            items := listView.FindAll({ControlType: UIA.ListItemControlTypeId})
+            count := items.Length
+        } catch {
+            ; 如果 FindAll 失败，退回遍历直接子元素
+            try {
+                for item in listView.GetChildren() {
+                    if (item.CurrentControlType = UIA.ListItemControlTypeId)
+                        count += 1
+                }
+            }
+        }
+        return count
+    }
+
     ; ---------- 通用 ----------
+    static focusCenter(*) {
+    ; 想实现 z /zt 居中显示，但是没有实现路径
+        hwndExplorer := WinActive("ahk_exe explorer.exe")
+        if !hwndExplorer {
+            Util.Tip("没有hwnd")
+            return
+        }
+        
+        ; 遍历列表项，找到拥有键盘焦点的项（即高亮项）
+        PostMessage(0x115, 1, 0, "ScrollBar2", "ahk_id " hwndExplorer) ; 向下滚动一行
+    }
+
+    static OnBack(*) {
+        SendInput("!{Left}")
+    }
+
+    ; 打开选中项的右键菜单。等价于按键盘的"菜单键"（Windows 里 = Shift+F10）。
+    ; 和 ^o（返回）不冲突：AHK 的热键表里 "o" 和 "^o" 是两个不同的槽，
+    ; KB.Validate 的归一化也只把裸大写字母折成 +x，不会把 ^o 折成 o。
+    ; 真正要小心的是文字输入：重命名 / 地址栏里按 o 必须打出一个 o。
+    static OnMenu(*) {
+        if (Guards.TextInput())
+            return Send("o")
+        SendInput("{AppsKey}")
+    }
+
+    static Onforward(*) {
+        SendInput("!{Right}")
+    }
+
     static OnTab(*) {
         if (Guards.TextInput())
             return Send("{Tab}")
@@ -156,3 +222,6 @@ class Explorer {
         Util.Tip("✘ 未找到文件列表（该窗口可能不是标准资源管理器）", 2500)
     }
 }
+
+
+Modules.Register(Explorer)

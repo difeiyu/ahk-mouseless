@@ -130,6 +130,10 @@ class KeyGuard {
         if (KeyGuard.Block.Has(vk)) {
             KeyGuard.Down[vk] := 1
             KeyGuard.Blocked += 1
+            ; v1.7.0（T3）：钩子层吞掉的键也进吞键记录。只做 Map 自增（Hit 内部
+            ; 保证不碰文件），异常一律吞掉 —— 钩子里抛异常会弹框并断掉整条吞键链。
+            if (SwallowLog.Record)
+                try SwallowLog.Hit(Modes.Current, KeyGuard.VkNames.Has(vk) ? KeyGuard.VkNames[vk] : "vk" vk)
             return 1                       ; 连同自动重复一起吞
         }
         if (KeyGuard.Watch.Has(vk)) {

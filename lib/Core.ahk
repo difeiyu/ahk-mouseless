@@ -1,4 +1,4 @@
-﻿; ============================================================
+; ============================================================
 ; lib/Core.ahk
 ;
 ;   Modes    当前模式（base / mouse）;   Apps     应用作用域（explorer）+ 排除名单（这些进程里脚本整体让位）
@@ -20,8 +20,27 @@
 ;   同键不同分              → 分高者先注册（AHK 先匹配先赢）
 ; ============================================================
 
+; v1.7.0：Util 提到 Core 的第一位 —— lib 里（Events/WinState/DragWin/Mouse…）到处要用
+; Util.Log / Util.Tip，以前靠"宿主记得先 include Util"这条口头约定；一旦宿主漏了，
+; #Warn All 会弹"局部变量 Util 可能未赋值"的警告框把脚本卡死（实测于 ws-probe）。
+; AHK v2 对同一个文件的重复 #Include 只算一次，所以各入口里原来那行不用删。
+#Include Util.ahk
 #Include Keys.ahk
 #Include Stats.ahk
+
+; v1.7.0：窗口身份（WindowIdentity）+ 统一匹配器（AppMatcher）。
+; 放在最前面：Events 的订阅过滤、热的 app 作用域、设置台的"为什么没命中"
+; 全部走这一份实现（以前是 Events 一套 + Apps.Active 一套）。
+#Include Match.ahk
+
+; v1.7.0（T7）：用鼠标模式搬窗口。放到 Core 里带进来，模块不需要各自 include。
+#Include DragWin.ahk
+
+; v1.7.0（T5）：窗口关闭后恢复位置/大小/最大化/模式（winstate.ini）
+#Include WinState.ahk
+
+; v1.7.0（T3）：吞键总开关 + 吞键记录（swallow.ini）
+#Include SwallowLog.ahk
 
 
 ; v1.4.5：鼠标模式的最低层吞键（WH_KEYBOARD_LL），所有测试都靠 Core 带进来
@@ -44,83 +63,422 @@ class Modes {
     ; base   = 主模式（就是 vim 的 insert：裸键全部原生，只有 <# 前缀键和热字串在工作）
     ; normal / visual = modules\Vim.ahk 的符号层，进入全靠热键，没有任何自动判断
     ; mouse  = 全模态鼠标模式
+    ;
+    ; v1.6 起模式的写入只有一个入口：Modes.To / Enter / Leave。
+    ; 模块**不许**再直接写 Modes.Current（以前有 7 处裸赋值，谁都不知道
+    ; 什么时候变的模式，也就没法挂钩子）。to 的顺序固定：
+    ;   (1) 造 ctx（此刻的前台 hwnd / 进程名 / 标题）
+    ;   (2) 派发"旧模式 leave"钩子
+    ;   (3) 改 Current
+    ;   (4) 派发"新模式 enter"钩子
     static Valid := ["base", "normal", "visual", "mouse"]
+
+    ; 模块自定义模式：Declare() 里先 Modes.Allow("scroll")，之后 Modes.Enter("scroll")
+    ; 才被接受。名字要去重，重复调用是幂等的（热重载会重复走 Declare）。
+    static Allow(name) {
+        if (name = "" || InList(Modes.Valid, name))
+            return 1
+        Modes.Valid.Push(name)
+        return 1
+    }
+
     static Current := "base"
     static Is(name) => (name = "*" || Modes.Current = name)
 
-    ; ---------- v1.4.5：切窗口就退回主模式 ----------
-    ; 用户口径：normal / visual / 鼠标模式里，只要前台窗口变了就回主模式。
-    ; 做法是"进模式时记住前台 hwnd，之后 120ms 轮询一次"（不是 SetWinEventHook：
-    ; 那个要跨线程回调，跟 AHK 的钩子线程搅在一起很容易卡死；120ms 的轮询
-    ; 只是读一个 hwnd，代价可以忽略）。
-    ; 退出动作由各模块自己注册（LeaveFns），Core 不反向依赖 modules。
-    static LeaveFns := Map()          ; "normal" / "visual" / "mouse" → 退出函数
-    static FocusExit := true          ; [General] FocusExit=0 关掉这个行为
-    static WatchHwnd := 0
-    static Watching := false
-    static WatchFn := (*) => Modes.CheckFocus()
+    static Hooks := Map()             ; 模式 → {enter: [fn], leave: [fn]}（观察者）
+    static Impl := Map()              ; 模式 → 退出实现（模块自己的 Leave）
+    static FocusExit := true          ; [General] FocusExit=0 关掉"切窗口回主模式"
     static MyPid := 0
+    static Subscribed := false        ; 是否已订阅窗口事件
+    static Watching := false          ; v1.6 起恒为 false（不再轮询，旧断言兼容用）
+    static Reason := "hotkey"         ; 本次切换的原因：hotkey / focus / vis-exit / ...
 
-    ; 模块在自己的 Declare 里登记：Modes.OnLeave("mouse", (*) => Mouse.Leave())
-    static OnLeave(mode, fn) {
-        Modes.LeaveFns[mode] := fn
+    ; ---------- v1.6.1：按窗口记模式 ----------
+    ; 记的是"这个窗口**最后一次**用的模式"（visual 折回 normal）：
+    ;   · 每次模式变化（Modes.To）立刻记账，同一窗口里 normal↔visual↔mouse 来回换，
+    ;     记录永远跟到最后一次，不会停在第一次进模式时的旧值；
+    ;   · 切走窗口时保留记录，切回来自动恢复；
+    ;   · 在某个窗口里主动按 Esc / Ctrl+[ / 编辑键退出 → 删掉该窗口的记录
+    ;     （主动退了就说明不想再被拽回去）；窗口销毁也删。
+    ; 开关：config.ini [General] RememberMode=0
+    static Mem := Map()               ; hwnd → "normal" / "mouse"
+    static CurHwnd := 0               ; 进非 base 模式时那个前台窗口
+    static Remember := true
+    ; v1.6.3：有些模式是"临时挂在一个公共窗口上的"，记下来只有坏处。
+    ;   tray（任务栏托盘溢出窗）的宿主是任务栏窗口，而任务栏是所有人共用的：
+    ;   一旦记成 Mem[任务栏]="tray"，以后任何时候焦点落到任务栏都会自动进托盘模式。
+    ;   模块自己声明 Modes.Keep("tray", false) 就能把它排除在"按窗口记模式"之外。
+    static NoMem := Map()
+    static Trace := false             ; [General] TraceFocus=1：把"事件→派发→处理"耗时写日志
+    static Resume := Map()            ; 模式名 → 该模块自己的"进入"函数（模块 Declare 里注册）
+
+    ; 模块注册"怎么重新进入这个模式"（Core 不认识具体模块）
+    static SetResume(name, fn) {
+        Modes.Resume[name] := fn
     }
 
-    static Watch() {
-        Modes.WatchHwnd := WinExist("A")
-        if (!Modes.FocusExit || Modes.Watching)
-            return
-        Modes.Watching := true
-        SetTimer(Modes.WatchFn, 120)
+    ; 这个模式要不要参与"按窗口记模式"（false = 不记，见 Modes.NoMem 的说明）
+    static Keep(name, flag := true) {
+        Modes.NoMem[name] := !flag
     }
+    static Remembers(name) => !Modes.NoMem.Has(name) || !Modes.NoMem[name]
 
-    static Unwatch() {
-        if (!Modes.Watching)
-            return
-        SetTimer(Modes.WatchFn, 0)
-        Modes.Watching := false
-    }
-
-    ; 前台窗口变了 → 让当前模式退出（回 base）
-    static CheckFocus(*) {
-        if (Modes.Current = "base") {
-            Modes.Unwatch()
+    ; ---------- v1.7.0：排他模式（T1） ----------
+    ; 处于这些模式时，KB.Eligible 只放行"本模式的绑定 + AlwaysOn"。
+    ; 语义：这个模式是一个**独占的键盘界面**（托盘导览就是），
+    ; 别的模块哪怕按 app 作用域误命中也不许插一脚。
+    ; 用法：模块 Declare 里 Modes.Solo("tray")。
+    static SoloSet := Map()
+    static Solo(name, flag := true) {
+        if (!flag) {
+            if (Modes.SoloSet.Has(name))
+                Modes.SoloSet.Delete(name)
             return
         }
-        h := WinExist("A")
-        if (!h || h = Modes.WatchHwnd)
-            return
-        ; 自己进程里的窗口（模式条 / 提示条）不算切窗口，只有设置台算
-        if (!Modes.MyPid)
-            Modes.MyPid := DllCall("GetCurrentProcessId", "UInt")
-        pid := 0
-        try pid := WinGetPID("ahk_id " h)
-        if (pid = Modes.MyPid && WinGetTitle("ahk_id " h) != "AutoHotkey64 设置")
-            return
-        Modes.WatchHwnd := h
-        Modes.Kick()
+        Modes.SoloSet[name] := 1
     }
 
-    static Kick() {
-        fn := Modes.LeaveFns.Has(Modes.Current) ? Modes.LeaveFns[Modes.Current] : 0
-        Util.Log("前台窗口变了，退出 " Modes.Current " 模式")
-        if (fn)
-            fn.Call()
-        else
-            Modes.Current := "base"
-        Modes.Unwatch()
+    ; ---------- v1.7.0：点击跨窗口（T6） ----------
+    ; 鼠标模式里点击会改变前台窗口，而"切窗口回 base"会把用户刚点进去的窗口
+    ; 踢出鼠标模式（点一下就得重进，很蠢）。所以点击前记下"光标下那个顶层窗口"，
+    ; 焦点真落到它身上时，把这个窗口的记忆写成 mouse —— 于是恢复逻辑
+    ; （OnFocus 第 3 步）自然会用 Mouse.Enter() 在新窗口里重新进 mouse。
+    ; 只认 800ms 内的点击，避免一次点击很久以后"莫名其妙"进模式。
+    static ClickHwnd := 0
+    static ClickTick := 0
+    static ClickMode := "mouse"
+    static ClickWindow(win := "mouse") {
+        pt := Buffer(8, 0)
+        if (!DllCall("GetCursorPos", "Ptr", pt))
+            return 0
+        x := NumGet(pt, 0, "Int"), y := NumGet(pt, 4, "Int")
+        h := DllCall("WindowFromPoint", "Int64", (y << 32) | (x & 0xFFFFFFFF), "Ptr")
+        if (!h)
+            return 0
+        Modes.ClickHwnd := Modes.Root(h)
+        Modes.ClickTick := A_TickCount
+        Modes.ClickMode := win
+        return Modes.ClickHwnd
+    }
+
+    ; 这次焦点变化是不是"我们自己点过去的"
+    static ClickedTo(nh) {
+        if (!Modes.ClickHwnd || !nh)
+            return false
+        if (A_TickCount - Modes.ClickTick > 800) {
+            Modes.ClickHwnd := 0
+            return false
+        }
+        if (Modes.Root(nh) != Modes.ClickHwnd)
+            return false
+        Modes.ClickHwnd := 0                 ; 一次点击只兑现一次
+        return true
+    }
+
+    ; ---------- 声明 ----------
+    ; 订阅某个模式的进出：Modes.On("normal").Enter((ctx) => ...)
+    static On(mode) => ModeHook(mode)
+
+    ; 兼容 v1.4.5 的写法：登记"这个模式怎么退出"（模块自己的实现，不是观察者）
+    static OnLeave(mode, fn) {
+        Modes.Impl[mode] := fn
+    }
+
+    static Add(mode, kind, fn) {
+        if (!Modes.Hooks.Has(mode))
+            Modes.Hooks[mode] := Map("enter", [], "leave", [])
+        Modes.Hooks[mode][kind].Push(fn)
+        return fn
+    }
+
+    ; ---------- 唯一的切换原语 ----------
+    static To(name, reason := "") {
+        if (reason = "")
+            reason := Modes.Reason
+        old := Modes.Current
+        if (old = name)
+            return
+        if (!InList(Modes.Valid, name)) {
+            Util.Log("未知模式，忽略切换：" name)
+            return
+        }
+        ctx := Modes.Ctx(old, name, reason)
+        Modes.Call(old, "leave", ctx)
+        Modes.Current := name
+        if (name != "base") {
+            ; 记住"是在哪个窗口进的这个模式"，并且**立刻**把这个窗口的最新模式记账：
+            ; 同一个窗口里 normal → visual → normal 来回换，记录永远跟到最后一次
+            ; （visual 折回 normal，因为切回来时 vim 层重新进 normal 更符合直觉）。
+            Modes.CurHwnd := ctx.hwnd
+            if (Modes.Remember && ctx.hwnd && Modes.Remembers(name))
+                Modes.Mem[ctx.hwnd] := (name = "visual") ? "normal" : name
+        } else if (Modes.Remember && old != "base" && reason != "focus" && Modes.CurHwnd) {
+            ; 主动退出（Esc / Ctrl+[ / 编辑键 / 鼠标模式 Esc）→ 这个窗口不该再有记忆，
+            ; 否则下次切回来又把你拽进刚退掉的模式。只有"切窗口"（reason=focus）保留。
+            ; 注意 Map.Delete 删不存在的键会抛 "Key not found"，必须先 Has。
+            if (Modes.Mem.Has(Modes.CurHwnd))
+                Modes.Mem.Delete(Modes.CurHwnd)
+        }
+        Modes.Call(name, "enter", ctx)
+        Modes.Reason := "hotkey"
+        if (name != "base" && Modes.FocusExit)
+            Modes.Subscribe()
+    }
+
+    static Enter(name, reason := "hotkey") => Modes.To(name, reason)
+    static Leave(reason := "") => Modes.To("base", reason)
+
+    ; 只给测试用：直接把状态拨过去，不派发钩子、不订阅事件
+    static Force(name) {
+        Modes.Current := name
+    }
+
+    static Ctx(from, to, reason) {
+        h := Modes.Root(WinExist("A"))
+        info := Events.Info(h)
+        return {from: from, to: to, mode: to, reason: reason
+              , hwnd: h, name: info.name, title: info.title
+              , class: info.class, pid: info.pid}
+    }
+
+    ; ---------- v1.6.3：窗口的"根拥有者" = 同一个上下文 ----------
+    ; 很多程序把弹出层做成独立的顶层窗口（Edge 的下载气泡 / 个人资料气泡 / 收藏气泡，
+    ; 都是 ahk_class Chrome_WidgetWin_1 的新 hwnd），但它们都是**被主窗口拥有**的：
+    ; GetWindow(hwnd, GW_OWNER) 指回主窗口。用户按 Alt+Tab 回来后模式能恢复，
+    ; 但聚焦弹出层时会被当成"切到了另一个窗口"→ 退出鼠标模式 → 光标立刻不可控。
+    ; 用 GA_ROOTOWNER 把 owner 链一路走到底，弹出层和主窗口就归并成同一个上下文：
+    ; 焦点在家族内部移动不再算切窗口，模式不退出，记忆也记在同一把钥匙上。
+    static Root(hwnd) {
+        if (!hwnd)
+            return 0
+        r := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 3, "Ptr")   ; GA_ROOTOWNER
+        return r ? r : hwnd
+    }
+
+    ; 窗口的客户区是不是空的（0×0）。"幽灵前台"的判据之一，见 OnFocus。
+    static EmptyRect(hwnd) {
+        r := Buffer(16, 0)
+        if (!DllCall("GetWindowRect", "Ptr", hwnd, "Ptr", r, "Int"))
+            return true                      ; 拿不到矩形就当它不存在
+        w := NumGet(r, 8, "Int") - NumGet(r, 0, "Int")
+        h := NumGet(r, 12, "Int") - NumGet(r, 4, "Int")
+        return (w <= 0 || h <= 0)
+    }
+
+    static Call(mode, kind, ctx) {
+        Modes.RunHooks(mode, kind, ctx)
+        if (mode != "*")
+            Modes.RunHooks("*", kind, ctx)     ; On("*") 是"所有模式"的观察者
+    }
+
+    static RunHooks(mode, kind, ctx) {
+        if (!Modes.Hooks.Has(mode))
+            return
+        for fn in Modes.Hooks[mode][kind].Clone() {
+            try fn(ctx)
+            catch as err
+                Util.Log("模式钩子异常（" mode "." kind "）：" err.Message)
+        }
+    }
+
+    ; ---------- v1.6：切窗口回主模式 = 窗口事件，零轮询 ----------
+    static Subscribe() {
+        if (Modes.Subscribed)
+            return
+        Modes.Remember := Config.Bool("General", "RememberMode", 1)   ; 按窗口记模式
+        Modes.Trace := Config.Bool("General", "TraceFocus", 0)         ; 切窗口耗时日志
+        ; 必须给一个"顶层具名函数"当回调：
+        ;   ① 直接传 Modes.OnFocus（未绑定的静态方法对象）→ 调用时抛
+        ;      "Too many parameters passed to function."
+        ;   ② 包一层匿名闭包也一样会抛（实测 Build 2.0.26）。
+        ; 顶层函数保留完整签名，是唯一稳的写法。
+        Events.Bind("focus", "*", FocusHook)
+        Events.Bind("destroy", "*", DestroyHook)
+        Modes.Subscribed := true
+        Util.Log("切窗口检测：已订阅窗口事件（无轮询）"
+               . (Modes.Remember ? "，按窗口记模式=开" : "，按窗口记模式=关"))
+    }
+
+    ; 读上下文里的字段：新式 Ev 用点取，老式 Map 用下标，都没有就空串
+    static Field(c, key) {
+        if (!IsObject(c))
+            return ""
+        if (Type(c) = "Map")
+            return c.Has(key) ? c[key] : ""
+        if (c.HasProp(key))
+            return c.%key%
+        return ""
+    }
+
+    ; 前台变了 → 先记下旧窗口的模式，让当前模式用它自己的实现退出，再恢复新窗口的模式
+    static OnFocus(c) {
+        if (!Modes.FocusExit && !Modes.Remember)
+            return
+        if (!Modes.MyPid)
+            Modes.MyPid := DllCall("GetCurrentProcessId", "UInt")
+        ; 自己进程里的窗口（模式条 / 提示条 / 指示器）不算切窗口，只有设置台算
+        if (p := Modes.Field(c, "pid")) {
+            if (p = Modes.MyPid && Modes.Field(c, "title") != "AutoHotkey64 设置")
+                return
+        }
+
+        ; 弹出菜单（右键菜单 / Menu 键 / Shift+F10）不是"切窗口"：
+        ; 它的 ahk_class 一律是 #32768，弹出来会把前台从原窗口挪到自己身上。
+        ; v1.6.3 实测：托盘导览里按 o 弹菜单 → 被当成切窗口 → 直接退出 tray 模式；
+        ; 同一个道理，normal / visual 里在编辑器里敲 Shift+F10 也会被踢回 base。
+        ; 菜单关掉后前台会回到原窗口（同一个 CurHwnd），所以这里直接放行最安全。
+        if (Modes.Field(c, "class") = "#32768")
+            return
+
+        ; 隐藏且 0×0 的"幽灵前台"不算切窗口：
+        ; 网络 / 音量 / 输入法这些 explorer flyout 关掉以后，会留下一个
+        ; 尺寸 0×0、IsWindowVisible=0 的窗口占着前台（v1.6.3 实测：
+        ; 托盘导览里按 o 打开网络 flyout → 关掉后前台变成
+        ; "Network Flyout"（explorer, rect 0,0 0x0）→ 被当成切窗口 → 退出模式）。
+        ; 用户眼前什么都没变，就不能算换了窗口。
+        ; 只判"真实窗口 + 隐藏 + 0×0"三件事同时成立；不存在的 hwnd（比如测试里
+        ; 合成的 ctx）不算幽灵，照常当作切窗口处理。
+        nh := Modes.Root(Modes.Field(c, "hwnd"))
+        if (nh && DllCall("IsWindow", "Ptr", nh, "Int")
+            && !DllCall("IsWindowVisible", "Ptr", nh, "Int") && Modes.EmptyRect(nh))
+            return
+
+        ; 同一个窗口内部的焦点抖动（点标签页、切子控件）不算"切窗口"：
+        ; 否则会白白退出再进一次模式，还会把模式条闪一下。
+        ; v1.6.3：弹出层按"根拥有者"归并（见 Modes.Root），所以 Edge 的下载气泡、
+        ; 个人资料气泡这类"主窗口拥有的独立顶层窗口"也走这条短路。
+        if (Modes.Current != "base" && Modes.CurHwnd && nh && nh = Modes.CurHwnd)
+            return
+
+        ; (1) 记账：visual 折回 normal，其余原样
+        ;     （正常路径在 Modes.To 里已经记过了；这里兜住 Modes.Force / 老模块直改状态的情况）
+        if (Modes.Remember && Modes.Current != "base" && Modes.CurHwnd
+            && Modes.Remembers(Modes.Current)) {
+            keep := (Modes.Current = "visual") ? "normal" : Modes.Current
+            Modes.Mem[Modes.CurHwnd] := keep
+        }
+
+        ; (1.5) v1.7.0（T6）：这次焦点变化如果是"鼠标模式里点过去的"，
+        ;       就把目标窗口的记忆写成 mouse，让第 (3) 步用 Mouse.Enter() 恢复。
+        if (Modes.Remember && nh && Modes.ClickedTo(nh)) {
+            Modes.Mem[nh] := Modes.ClickMode
+            Util.Log("点击跨窗口：焦点落到 " nh "，记为 " Modes.ClickMode " 模式")
+        }
+
+        ; (2) 退出当前模式（原有行为）
+        if (Modes.FocusExit && Modes.Current != "base") {
+            Modes.Reason := "focus"
+            fn := Modes.Impl.Has(Modes.Current) ? Modes.Impl[Modes.Current] : 0
+            Util.Log("前台窗口变了（" Modes.Field(c, "name") "），退出 " Modes.Current " 模式")
+            if (fn)
+                fn.Call()
+            else
+                Modes.To("base", "focus")
+            Modes.Reason := "hotkey"        ; 别把这个原因漏给下一次热键切换
+        }
+
+        ; (3) 恢复新窗口上次的模式（没记录就保持 base）
+        if (!Modes.Remember)
+            return
+        if (!nh)
+            return
+        want := Modes.Mem.Has(nh) ? Modes.Mem[nh] : "base"
+        if (want = "base" || want = Modes.Current)
+            return
+        if (!Modes.Resume.Has(want)) {
+            Util.Log("窗口 " nh " 记的是 " want "，但没有模块注册恢复入口")
+            return
+        }
+        Util.Log("恢复窗口 " nh " 上次的 " want " 模式")
+        try Modes.Resume[want].Call()
+        catch as err
+            Util.Log("恢复模式失败（" want "）：" err.Message)
+    }
+
+    ; 窗口销毁 → 把它那条记忆删掉，别让 hwnd 复用后"继承"上一个窗口的模式
+    static OnDestroy(c) {
+        if (!Modes.Remember)
+            return
+        h := Modes.Field(c, "hwnd")
+        ; v1.6.3：弹出层销毁时不能删主窗口的记忆（它的根拥有者是主窗口）
+        if (h && Modes.Root(h) != h)
+            return
+        if (h && Modes.Mem.Has(h)) {
+            Modes.Mem.Delete(h)
+            Util.Log("窗口 " h " 已销毁，删掉它的模式记忆")
+        }
     }
 }
 
+; 前台变化事件的"顶层具名"入口（见 Modes.Subscribe 里的说明）
+; v1.6.3：Modes.Trace 打开时，把"事件发生 → 派发开始 → 处理结束"三段耗时写进日志
+FocusHook(e) {
+    t0 := A_TickCount
+    Modes.OnFocus(e)
+    if (!Modes.Trace)
+        return
+    evT := Events.Field(e, "time")
+    lag := evT ? (t0 - evT) : -1
+    Util.Log("切窗口耗时：事件→派发 " lag "ms，处理 " (A_TickCount - t0) "ms"
+           . "（当前模式 " Modes.Current "）")
+}
+; 窗口销毁事件的顶层入口（同上：静态方法对象不能直接当回调）
+DestroyHook(e) => Modes.OnDestroy(e)
+
+; Modes.On("normal") 返回的小句柄，只为了让写法读起来像句子
+class ModeHook {
+    __New(mode) {
+        this.Mode := mode
+    }
+    Enter(fn) => Modes.Add(this.Mode, "enter", fn)
+    Leave(fn) => Modes.Add(this.Mode, "leave", fn)
+}
+
 class Apps {
+    ; v1.7.0（T1/T2）：
+    ;   旧实现 = Apps.Active(name) 里硬编码 explorer，且最后一条是
+    ;   WinActive("ahk_exe explorer.exe") —— 任务栏 Shell_TrayWnd 也是 explorer.exe，
+    ;   所以"托盘溢出窗打开时（前台=任务栏）"，Explorer 模块的 h/j/k/l/g 和
+    ;   Tray 模块的 h/j/k/l 同时生效，一次按键两个动作。
+    ;
+    ;   现在：
+    ;     - 作用域判定统一走 AppMatcher（与事件订阅同一套语义，支持 exe&class 组合）
+    ;     - explorer 的别名**收紧到文件资源管理器窗口类**，任务栏/桌面不再算
+    ;     - 新别名在这里登记一行就够，模块里不再自己写 WinActive
     static Valid := ["explorer"]
 
+    ; 别名表：name → 规则（AppMatcher 语法）
+    static Alias := Map(
+        "explorer", "class:CabinetWClass|ExploreWClass"
+    )
+
+    static Spec(name) {
+        if (Apps.Alias.Has(name))
+            return Apps.Alias[name]
+        return "exe:" name                      ; 没登记的名字按进程名判（兼容旧写法）
+    }
+
+    static HitName(name, target := "A") {
+        return AppMatcher.Hit(Apps.Spec(name), target)
+    }
+
     static Active(name) {
-        if (name = "explorer")
-            return (WinActive("ahk_class CabinetWClass")
-                 || WinActive("ahk_class ExploreWClass")
-                 || WinActive("ahk_exe explorer.exe"))
-        return false
+        ; 允许直接传规则串（模块里写 app: "exe:foo.exe&class:Bar" 这种）
+        if (InStr(name, ":") || InStr(name, "|") || InStr(name, "&"))
+            return AppMatcher.Hit(name)
+        return AppMatcher.Hit(Apps.Spec(name))
+    }
+
+    ; 匹配串（KB 里 app 字段）：字符串或对象都行
+    static Match(spec, target := "A") {
+        if (IsObject(spec))
+            return AppMatcher.Hit(spec, target)
+        s := Trim("" spec)
+        if (s = "" || s = "*")
+            return true
+        if (InStr(s, ":") || InStr(s, "|") || InStr(s, "&") || InStr(s, "*") || InStr(s, "."))
+            return AppMatcher.Hit(s, target)     ; 明显是规则/进程名
+        return AppMatcher.Hit(Apps.Spec(s), target)
     }
 
     ; ---------- 排除名单 ----------
@@ -179,6 +537,21 @@ class Guards {
 
     static NotTextInput() => !Guards.TextInput()
     static InMouseMode() => Modes.Is("mouse")
+
+    ; 只有"干净"地按字母/数字时才吞键：带 Ctrl / Alt / Win 的组合键一律放行。
+    ;
+    ; 为什么必须加这道门（v1.6.2 实测）：吞键行注册的是裸键热键，而 AHK 的裸键热键
+    ; 在按着 Ctrl/Alt/Win 时**照样会命中**并吞掉按键。于是本模块自己注入的
+    ; Ctrl+Shift+M（WT 的 mark 模式开关）被自己的吞键热键吃掉，mark 模式打不开；
+    ; 同理 normal 模式里的 ^c / ^v / ^z 这类组合键也被吞掉。
+    static PlainKey() {
+        ; 注意：GetKeyState 不认 "Win"，必须写 LWin/RWin（v1.6.2 实测会抛
+        ; "Parameter #1 of GetKeyState is invalid. Specifically: Win"）
+        return !(GetKeyState("Ctrl", "P") || GetKeyState("Ctrl")
+              || GetKeyState("Alt", "P")  || GetKeyState("Alt")
+              || GetKeyState("LWin", "P") || GetKeyState("LWin")
+              || GetKeyState("RWin", "P") || GetKeyState("RWin"))
+    }
 }
 
 class Config {
@@ -196,6 +569,59 @@ class Config {
     }
     static Bool(section, key, def) => (Config.Get(section, key, def ? 1 : 0) != 0)
     static Num(section, key, def)  => (Config.Get(section, key, def) + 0)
+
+    ; 写一项（v1.7.0：设置台的开关类选项用；键位仍然只写 keys.ini）
+    ;
+    ; 为什么不用 IniWrite：实测 v2.0.26 的 IniWrite 会把整个文件改写成 **UTF-16**，
+    ; 而 IniRead 读不回来（同一个进程里紧接着读都返回默认值，见 test\tmp-ns 的实验），
+    ; config.ini 里的中文注释也会跟着遭殃。所以这里按"读文本 → 改一行 → 写回 UTF-8"。
+    static Set(section, key, val) {
+        Config.Cache[section "." key] := "" val
+        path := Config.Ini
+        txt := ""
+        try txt := FileRead(path, "UTF-8")
+        lines := (txt = "") ? [] : StrSplit(txt, "`n")
+        out := []
+        inSec := false, done := false, secSeen := false
+        for line in lines {
+            l := RTrim(line, "`r")
+            t := Trim(l)
+            if (SubStr(t, 1, 1) = "[" && SubStr(t, -1) = "]") {
+                if (inSec && !done) {              ; 本节结束还没这个键 → 补在节尾
+                    out.Push(key "=" val)
+                    done := true
+                }
+                name := StrLower(Trim(t, "[] `t"))
+                inSec := (name = StrLower(section))
+                if (inSec)
+                    secSeen := true
+                out.Push(l)
+                continue
+            }
+            if (inSec && !done && InStr(t, "=")) {
+                k := Trim(SubStr(t, 1, InStr(t, "=") - 1))
+                if (StrLower(k) = StrLower(key)) {
+                    out.Push(key "=" val)
+                    done := true
+                    continue
+                }
+            }
+            out.Push(l)
+        }
+        if (!done) {
+            if (!secSeen) {
+                out.Push("[" section "]")
+                out.Push(key "=" val)
+            } else
+                out.Push(key "=" val)
+        }
+        s := ""
+        for l in out
+            s .= l "`n"
+        try FileDelete(path)
+        try FileAppend(s, path, "UTF-8")
+        return 1
+    }
 
     ; 读列表型配置。两种写法都认：
     ;   ExcludeAppByName = ["doubao.exe", "game.exe"]
@@ -235,9 +661,13 @@ class KB {
         KB.AssertCallback(fn, "处理函数", key)
         if (guard != 0)
             KB.AssertCallback(guard, "守卫条件", key)
-        score := (mode = "*" ? 0 : 2) + (app = "*" ? 0 : 1)
+        ; app 可能是规则串/对象，不能用 app = "*" 直接比（对象比字符串恒为假但语义不清）
+        star := !IsObject(app) && (app = "*" || app = "")
+        score := (mode = "*" ? 0 : 2) + (star ? 0 : 1)
+        ; v1.7.0：纯吞键行（fn 就是 KB.Swallow）打标记，设置台/总开关要认它
+        pure := (fn = KB.Swallow)
         KB.Items.Push({Key: key, Fn: fn, Desc: desc, Mode: mode, App: app
-                     , Guard: guard, Score: score, Id: id, DefKey: defKey})
+                     , Guard: guard, Score: score, Id: id, DefKey: defKey, Pure: pure})
     }
 
     ; ---------- 动作层 ----------
@@ -347,7 +777,7 @@ class KB {
         name := KB.SWName(key)
         if (table.HasOwnProp(name))
             throw ValueError("吞键行名重复：" name "（键 " key "）")
-        row := {key: key, desc: label "：吞键（" key "）"}
+        row := {key: key, desc: label "：吞键（" key "）", guard: "plain"}
         if (mode != "")
             row.mode := mode
         table.%name% := row
@@ -389,7 +819,9 @@ class KB {
     ; 于是 u / n / y 在鼠标模式里既不移动也不吞键，直接漏进前台程序。
     ; 这里改成"表里用到的键全部跳过，其余字母/数字全吞"，换键位不用动它。
     ; 注意：必须和 Bind 用同一套 keys.ini 覆盖规则，否则算出来的"用到"是错的。
-    static SwallowRest(ns, table, label, mode, letters := "abcdefghijklmnopqrstuvwxyz", digits := true) {
+    ; mode 可以省：留空 = 只按应用令牌生效（不限模式）。
+    ; 托盘模块就是这么用的（tray 已经不是模式了，再传 "tray" 只会造死声明）。
+    static SwallowRest(ns, table, label, mode := "", letters := "abcdefghijklmnopqrstuvwxyz", digits := true) {
         used := Map()
         for name in table.OwnProps() {
             row := table.%name%
@@ -461,8 +893,9 @@ class KB {
             case "text":    return (*) => Guards.TextInput()
             case "nottext": return (*) => Guards.NotTextInput()
             case "inmouse": return (*) => Guards.InMouseMode()
+            case "plain":   return (*) => Guards.PlainKey()
         }
-        throw ValueError("未知守卫名：" name "（可用：text / nottext / inmouse）")
+        throw ValueError("未知守卫名：" name "（可用：text / nottext / inmouse / plain）")
     }
 
     ; AHK v2 的坑：Class.StaticMethod 取到的是「未绑定 this 的方法对象」。
@@ -490,7 +923,7 @@ class KB {
                 continue
             seen[sig] := 1
             groups += 1
-            try KB.Eligible(b.Mode, b.App, b.Guard, exempt)
+            try KB.Eligible(b, exempt)
             catch as e {
                 bad += 1
                 KB.Warnings.Push("条件执行失败（" b.Key "）：" e.Message)
@@ -505,11 +938,18 @@ class KB {
         for b in KB.Items {
             if (b.Mode != "*" && !InList(Modes.Valid, b.Mode))
                 throw ValueError("未知模式“" b.Mode "”，来自 " b.Key "（" b.Desc "）")
-            if (b.App != "*" && !InList(Apps.Valid, b.App))
-                throw ValueError("未知应用作用域“" b.App "”，来自 " b.Key "（" b.Desc "）")
-            sig := KB.NormKey(b.Key) "|" b.Mode "|" b.App
+            ; v1.7.0：app 作用域允许三种写法 ——
+            ;   ① "*"                任意
+            ;   ② 登记过的别名        "explorer"
+            ;   ③ 完整匹配规则        "exe:foo.exe&class:Bar" / "class:A|B" / {exe:"…", class:"…"}
+            ; 以前只允许 ① ②（Valid 名单），所以模块想精确匹配时只能写死 exe，
+            ; powertoys-peek 就是这么被放进来的（且只按 exe 判，5 个窗口全中）。
+            if (b.App != "*" && !IsObject(b.App) && !KB.IsAlias(b.App) && !KB.IsRule(b.App))
+                throw ValueError("未知应用作用域“" b.App "”，来自 " b.Key "（" b.Desc "）"
+                               . "；要按规则匹配请写成 exe:… / class:… 的形式")
+            sig := KB.NormKey(b.Key) "|" b.Mode "|" KB.AppSig(b.App)
             if (seen.Has(sig))
-                throw ValueError("重复绑定：同键 " b.Key "、同模式 " b.Mode "、同应用 " b.App)
+                throw ValueError("重复绑定：同键 " b.Key "、同模式 " b.Mode "、同应用 " KB.AppSig(b.App) )
             seen[sig] := 1
         }
         ; 同键同分但作用域不同 → 无法静态判定谁该赢
@@ -635,7 +1075,7 @@ class KB {
     ; 组内按优先级挑第一个"此刻可用"的声明；都不可用返回 0。
     static Pick(list) {
         for b in list
-            if (KB.Eligible(b.Mode, b.App, b.Guard, KB.Exempt(b)))
+            if (KB.Eligible(b, KB.Exempt(b)))
                 return b
         return 0
     }
@@ -654,7 +1094,7 @@ class KB {
         return out
     }
 
-    static Predicate(mode, app, guard, exempt) => (*) => KB.Eligible(mode, app, guard, exempt)
+    static Predicate(mode, app, guard, exempt) => (*) => KB.Eligible({Mode: mode, App: app, Guard: guard, Id: "", Key: ""}, exempt)
 
     ; 鼠标模式是全模态层：进入后只有鼠标键与 AlwaysOn 有效，
     ; 其余绑定（导航 / 资源管理器 / 虚拟桌面）一律让位，按键原样透传给系统。
@@ -673,17 +1113,59 @@ class KB {
         return InList(KB.AlwaysOn, b.Key)
     }
 
-    static Eligible(mode, app, guard, exempt) {
+    ; 规则串判断：带字段前缀 / 或 / 与 / 通配 / 点号 → 当作完整规则
+    static IsRule(s) => (InStr(s, ":") || InStr(s, "|") || InStr(s, "&")
+                      || InStr(s, "*") || InStr(s, "."))
+
+    ; 别名（Apps.Alias 登记过的）或模块自己用 Apps.Alias[...] 注册的名字
+    static IsAlias(s) => Apps.Alias.Has(s)
+
+    ; app 作用域的比较签名（对象 → 字段排序后的串）
+    static AppSig(a) {
+        if (!IsObject(a))
+            return "" a
+        parts := []
+        pairs := (Type(a) = "Map") ? a : a.OwnProps()
+        for k, v in pairs
+            parts.Push(k "=" v)
+        out := ""
+        for p in parts
+            out .= (out = "" ? "" : "&") p
+        return out
+    }
+
+    ; 两种调用形式都支持（v1.7.0 起推荐传绑定对象）：
+    ;   KB.Eligible(b, exempt)                        ← 新：能按动作 ID 判 AlwaysOn
+    ;   KB.Eligible(mode, app, guard, exempt)         ← 旧：v11.ahk 等老测试还在用
+    static Eligible(b, p2 := "*", p3 := 0, p4 := false) {
+        if (!IsObject(b)) {
+            ; 旧形参没有 Pure/Id/Key —— 补齐成"非纯吞键"，否则下面 b.Pure 会抛
+            ; "This value of type Object has no property named Pure"（v11 实测）
+            b := {Mode: b, App: p2, Guard: p3, Id: "", Key: "", Pure: false}
+            exempt := p4
+        } else
+            exempt := p2
         ; 排除名单最先判：命中就整体让位，连 AlwaysOn 也不例外
         if (Apps.Excluded())
             return false
-        if (mode != "*" && Modes.Current != mode)
+        ; 排他模式（Modes.Solo）：只放行"本模式的键 + AlwaysOn（Esc/End/入口键）"。
+        ; 这是在 app 作用域之上再加一层：托盘导览时哪怕某个模块按进程名误命中，
+        ; 它的 h/j/k/l 也进不来（T1 的直接防线；另一层是 explorer 别名收紧）。
+        ; 入参统一是"绑定对象"（b.Mode/b.App/b.Guard/b.Id/b.Key），
+        ; 这样 exempt 才能按动作 ID 判（AlwaysOnIds）。
+        if (Modes.SoloSet.Has(Modes.Current) && b.Mode != Modes.Current && !exempt)
             return false
-        if (app != "*" && !Apps.Active(app))
+        if (b.Mode != "*" && Modes.Current != b.Mode)
+            return false
+        if (b.App != "*" && !Apps.Match(b.App))
             return false
         if (KB.Modal && !exempt && Modes.Current = "mouse")
             return false
-        if (guard && !guard.Call())
+        ; v1.7.0（T3）：吞键总开关关掉后，纯吞键行一律不生效（键原样漏给前台）
+        ; 用 HasProp 兜底：外部传进来的对象字面量未必带 Pure 字段
+        if (b.HasProp("Pure") && b.Pure && !SwallowLog.Master)
+            return false
+        if (b.HasProp("Guard") && b.Guard && !b.Guard.Call())
             return false
         return true
     }
@@ -701,6 +1183,9 @@ class KB {
                              , A_ScriptDir . "\fire.log", "UTF-8")
             if (b.Id != "")
                 Stats.Hit(b.Id)          ; 计数点在"守卫已通过、动作将执行"这一瞬间
+            ; v1.7.0（T3）：热键层吞掉的键也进吞键记录（钩子层那份在 KeyGuard 里记）
+            if (b.HasProp("Pure") && b.Pure)
+                SwallowLog.Hit(b.Mode, b.Key)
             b.Fn.Call()
         } catch as e {
             Util.Tip("✘ " b.Desc "：" e.Message, 3000)
@@ -711,10 +1196,81 @@ class KB {
     static Count() => KB.Items.Length
 }
 
+; ============================================================
+; 模块注册表（v1.7.0，T3）
+;
+; 以前 App.Start() 里手写 8 行 Xxx.Declare()：新增一个模块要记得回来加一行，
+; 忘了就是"文件在、include 在、键不生效"，而且没有任何地方能列出"哪些模块活着"。
+;
+; 现在每个模块文件末尾写一行：
+;     Modules.Register(Peek)
+; Core 按 include 顺序（= 文件顺序 = 注册顺序）依次 Declare()，并记录每个模块的
+; 声明结果（ok / disabled / 失败：原因）。设置台「模块」页读的就是这个 Report。
+;
+; 说明：AHK 没有"运行时按文件名加载类"，所以 #Include 必须在入口文件里；
+; 能被自动发现的只有"已经被 include 进来的类"。设置台会把 modules\ 目录里
+; 没注册的 .ahk 也列出来并标注"未加载"，免得写了文件以为生效了。
+; ============================================================
+class Modules {
+    static Reg := []                  ; 按 include 顺序的类对象
+    static Names := Map()             ; 类名 → 1（去重）
+    static Report := Map()            ; 类名 → "ok" / "disabled" / "失败：…"
+
+    ; 取"类对象"自己的名字。实测（v2.0.26）：对类对象取 cls.__Class 得到的是
+    ; 字符串 "Class"（所有类都一样！），真正的类名在 cls.Prototype.__Class 里。
+    ; 踩过：用 __Class 去重 → 8 个模块只注册成功 1 个（全被当成 "Class"），
+    ; 然后只有 Nav 声明了，normal 模式怎么都进不去。
+    static Name(cls) => cls.Prototype.__Class
+
+    static Register(cls) {
+        nm := Modules.Name(cls)
+        if (Modules.Names.Has(nm))
+            return
+        Modules.Names[nm] := 1
+        Modules.Reg.Push(cls)
+    }
+
+    static Enabled(cls) {
+        return Config.Bool("Modules", Modules.Name(cls), 1)
+    }
+
+    static DeclareAll() {
+        Modules.Report := Map()
+        for cls in Modules.Reg {
+            nm := Modules.Name(cls)
+            if (!Modules.Enabled(cls)) {
+                Modules.Report[nm] := "disabled"
+                continue
+            }
+            try {
+                cls.Declare()
+                Modules.Report[nm] := "ok"
+            } catch as e {
+                Modules.Report[nm] := "失败：" e.Message
+                KB.Warnings.Push("模块 " nm " 声明失败：" e.Message)
+                Util.Log("模块 " nm " 声明失败：" e.Message " @" e.File ":" e.Line)
+            }
+        }
+        return Modules.Report
+    }
+
+    ; 一行摘要（日志/自检用）：Nav ok, Vim ok, …
+    static Text() {
+        out := ""
+        for cls in Modules.Reg {
+            nm := Modules.Name(cls)
+            st := Modules.Report.Has(nm) ? Modules.Report[nm] : "未声明"
+            out .= (out = "" ? "" : " / ") nm " " st
+        }
+        return out
+    }
+}
+
 class App {
-    static Version := "1.5.2"
+    static Version := "1.8.5"
     static DryRun := false
     static SettingsRequested := false
+    static ModuleReport := 0
 
     static Start() {
         ; 菜单掩码键（mask key）。
@@ -738,6 +1294,7 @@ class App {
         Stats.Enabled := Config.Bool("General", "StatsEnabled", 1)
         KB.FireLog := Config.Bool("General", "FireLog", 0)
         Modes.FocusExit := Config.Bool("General", "FocusExit", 1)
+        SwallowLog.Init()              ; v1.7.0（T3）：吞键总开关 / 记录开关
 
         ; 1) 热字串（自检时跳过：它一旦装上就真的会触发）
         if (!App.DryRun && Config.Bool("Text", "Enabled", 1)) {
@@ -749,12 +1306,12 @@ class App {
         }
 
         ; 2) 各模块只"声明"，不注册
-        Nav.Declare()
-        Vim.Declare()
-        Explorer.Declare()
-        Mouse.Declare()
-        Desktop.Declare()
-        Ime.Declare()
+        ; v1.7.0（T3）：不再在 Core 里手写 Declare 调用清单 ——
+        ; 每个模块文件在**自己文件末尾**写一行 Modules.Register(类名)，
+        ; Core 按 include 顺序依次调用 Declare()。
+        ; 这样新增模块只改两个地方（入口 #Include + 模块自己那一行），
+        ; 不需要回到 Core 里加一行，也不会漏。
+        App.ModuleReport := Modules.DeclareAll()
 
         ; 3) 校验：任何冲突都在注册之前报出来
         try {
@@ -770,7 +1327,8 @@ class App {
         if (App.DryRun) {
             KB.Apply()                 ; 真注册一遍，用来验证键名写法是否合法
             probe := KB.ProbePredicates()
-            App.Dump(App.BindingTable() "`n条件组探测：" probe.Groups " 组，失败 " probe.Bad " 组")
+            App.Dump(App.BindingTable() "`n条件组探测：" probe.Groups " 组，失败 " probe.Bad " 组"
+                   . "`n=== 模块（v" App.Version " 注册表）===`n" Modules.Text())
             App.Report()
             ExitApp
         }
@@ -780,7 +1338,10 @@ class App {
         KB.Apply()
         KB.ProbePredicates()           ; 条件先跑一遍，坏的当场提示，不留给按键
         Mouse.InstallExitHook()
+        WinState.Wire()                ; v1.7.0（T5）：窗口状态持久化（事件驱动，无轮询）
         OnExit((*) => Stats.Save())    ; 退出/重载前把计数落盘
+        OnExit((*) => WinState.Save()) ; 同上：窗口状态
+        OnExit((*) => SwallowLog.Save())
         App.WatchConfig()
         App.Report()
     }
@@ -888,11 +1449,12 @@ class App {
         }
 
         msg := "已生成 " path
-             . "`n`n还差入口这两行（AutoHotkey64.ahk）："
+             . "`n`n还差入口这一行（AutoHotkey64.ahk 的 modules 那一段）："
              . "`n    #Include modules\" cls ".ahk"
-             . "`n    " cls ".Declare()"
-             . "`n`n#Include 放 modules 那一段里，Declare() 放 App.Start() 里"
-             . "`nNav.Declare() 旁边；写进表里就能用，改键走 keys.ini。"
+             . "`n`n不需要再往 App.Start() 里加 " cls ".Declare() ——"
+             . "文件末尾的 Modules.Register(" cls ") 会自己进注册表，"
+             . "Modules.DeclareAll() 启动时统一调用。"
+             . "`n写进表里就能用，改键走 keys.ini；不想用就 [Modules] " cls "=0。"
         App.Say(msg)
         if (!quiet)
             MsgBox(msg, "新模块骨架", "Iconi")
@@ -918,9 +1480,9 @@ out := "
 ;   停用   keys.ini 写 @NS@.pageUp=none
 ;   换名   desc 改这里，设置台与统计都跟着变
 ;
-; 加完要在 AutoHotkey64.ahk 里加两行：
+; 加完只需要在 AutoHotkey64.ahk 里加一行：
 ;     #Include modules\@CLS@.ahk
-;     @CLS@.Declare()
+; 文件末尾的 Modules.Register 会让它自己进注册表（不用再改 App.Start）
 ; ============================================================
 
 class @CLS@ {
@@ -943,6 +1505,8 @@ class @CLS@ {
         Send("{PgDn}")
     }
 }
+
+Modules.Register(@CLS@)
 )"
         return StrReplace(StrReplace(out, "@CLS@", cls), "@NS@", ns)
     }
@@ -1003,9 +1567,16 @@ class ModeBar {
     static Alpha := 235
     static Color := {normal: "35C759", visual: "AF52DE"}
 
-    ; state: "normal" / "visual" / 其它（= 隐藏）
-    static Show(state) {
-        if (state != "normal" && state != "visual")
+    ; state: "normal" / "visual" / 其它（= 隐藏；自定义模式请传 color）
+    static Show(state, color := "") {
+        c := ""
+        if (state = "normal")
+            c := ModeBar.Color.normal
+        else if (state = "visual")
+            c := ModeBar.Color.visual
+        else if (color != "")
+            c := color
+        if (c = "")
             return ModeBar.Hide()
 
         ModeBar.State := state
@@ -1019,7 +1590,7 @@ class ModeBar {
             WinSetExStyle("+0x08000000", ModeBar.Gui)     ; WS_EX_NOACTIVATE
             WinSetExStyle("+0x00000020", ModeBar.Gui)     ; WS_EX_TRANSPARENT
         }
-        ModeBar.Gui.BackColor := ModeBar.Color.%state%
+        ModeBar.Gui.BackColor := c
         x := (A_ScreenWidth - ModeBar.W) // 2
         ModeBar.Gui.Show("NA x" x " y0 w" ModeBar.W " h" ModeBar.H)
         try WinSetTransparent(ModeBar.Alpha, ModeBar.Gui)
@@ -1033,3 +1604,4 @@ class ModeBar {
         return 1
     }
 }
+
