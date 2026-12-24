@@ -1,8 +1,8 @@
 ; ============================================================
 ; modules/Vim.ahk —— normal / visual 两个模式
 ;
-; Visual 选区完全由 NativeSelection 驱动：不再使用 Send("+" spec)、
-; 不再依赖 SelPre / Vim.Dir。当前 Provider 仅支持标准 Win32 Edit。
+; Visual 选区通过 NativeSelection Facade 驱动；控件能力由 Provider 探测并选择。
+; Vim 不直接依赖 Win32 / UIA / IA2 等底层接口。
 ; normal 模式保留原有 Send 导航和编辑行为。
 ; ============================================================
 
@@ -134,7 +134,7 @@ class Vim {
     static BeginVisual(*) {
         Modes.Enter("visual")
         Vim.ShowBar("visual")
-        Util.Log("进入 visual 模式（NativeSelection）")
+        Util.Log("进入 visual 模式（Provider: " NativeSelection.ProviderName "）")
         Util.Tip("visual：hjkl 移动 / H L 行首行尾 / y 复制 / x 剪切 / Esc 取消", 1600)
     }
 
