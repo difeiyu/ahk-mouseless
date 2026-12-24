@@ -364,7 +364,7 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     if (command != 9 && !sendKey(vk, true, control)) {
         put(error, capacity, g_error); return 0;
     }
-    g.lastVirtualKey = vk;
+    g.lastVirtualKey = command == 9 ? VK_RIGHT : vk;
     if (g.provider != Provider::Keyboard && !refreshActiveFromNativeSelection()) {
         put(error, capacity, g_error); return 0;
     }
