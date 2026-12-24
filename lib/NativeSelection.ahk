@@ -610,6 +610,9 @@ class NSProviderUIA {
         this.UnitToOffset := [0]
         this.OffsetToUnit[0] := 0
         this.SnapshotLength := StrLen(text)
+        ; A per-Character COM walk is bounded to avoid a long UI freeze on huge documents.
+        if (this.SnapshotLength > 20000)
+            return false
         cursor := this.Document.Clone()
         cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, this.Document, UIA.TextPatternRangeEndpoint.Start)
         offset := 0, unit := 0, rebuilt := ""
@@ -666,6 +669,15 @@ class NSProviderUIA {
             this.Error := "焦点已离开 UIA Visual 目标"
             return false
         }
+        try currentElement := UIA.GetFocusedElement()
+        catch {
+            this.Error := "无法重新确认 UIA 焦点元素"
+            return false
+        }
+        if !UIA.CompareElements(currentElement, this.Element) {
+            this.Error := "UIA 焦点元素已变化，拒绝向旧编辑器写入"
+            return false
+        }
         if !this.OffsetToUnit.Has(anchor) || !this.OffsetToUnit.Has(cursor) {
             this.Error := "目标偏移不是已验证的 UIA Character 边界"
             return false
@@ -697,12 +709,22 @@ class NSProviderUIA {
     Copy() {
         if (NSFocus.Capture().hwnd != this.Hwnd)
             return false
+        try currentElement := UIA.GetFocusedElement()
+        catch
+            return false
+        if !UIA.CompareElements(currentElement, this.Element)
+            return false
         Send("^c")
         return true
     }
 
     Cut() {
         if (NSFocus.Capture().hwnd != this.Hwnd)
+            return false
+        try currentElement := UIA.GetFocusedElement()
+        catch
+            return false
+        if !UIA.CompareElements(currentElement, this.Element)
             return false
         Send("^x")
         return true
