@@ -291,16 +291,18 @@ bool beginKeyboard(HWND hwnd, HWND foreground, DWORD pid) {
 }
 bool sendCopyCut(bool cut) {
     if (!sameFocus()) { g_error = L"焦点已离开 Visual 目标控件"; return false; }
-    INPUT input[4]{};
-    input[0].type = INPUT_KEYBOARD; input[0].ki.wVk = VK_CONTROL;
-    input[1].type = INPUT_KEYBOARD; input[1].ki.wVk = cut ? 'X' : 'C';
-    input[2].type = INPUT_KEYBOARD; input[2].ki.wVk = cut ? 'X' : 'C';
-    input[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    input[3].type = INPUT_KEYBOARD; input[3].ki.wVk = VK_CONTROL;
-    input[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    if (SendInput(4, input, sizeof(INPUT)) != 4) {
-        g_error = cut ? L"发送 Ctrl+X 失败" : L"发送 Ctrl+C 失败"; return false;
+    if (g.provider == Provider::Edit || g.provider == Provider::RichEdit) {
+        const UINT message = cut ? 0x0300 : 0x0301; // WM_CUT / WM_COPY
+        if (!send(g.hwnd, message, 0, 0)) {
+            g_error = cut ? L"WM_CUT 超时或目标窗口无响应" : L"WM_COPY 超时或目标窗口无响应";
+            return false;
+        }
+        return true;
     }
+    if (!sendKey(cut ? 'X' : 'C', false, true)) return false;
+    // SendInput queues keyboard input; allow the target UI thread to process
+    // Ctrl+C/X before the caller collapses or ends the Visual session.
+    Sleep(40);
     return true;
 }
 }
