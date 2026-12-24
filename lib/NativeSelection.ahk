@@ -558,13 +558,15 @@ class NSProviderUIA {
                 result.detail .= "；GetSelection 未返回插入点/选区"
                 return result
             }
-            result.read_selection := true
             this.Hwnd := target.hwnd
             this.Pid := target.pid
             if !this.BuildCoordinateMap(text) {
                 result.detail .= "；UIA Character 单位无法与 AHK UTF-16 快照建立无损映射"
                 return result
             }
+            ; Validate that the live selection endpoints also land on mapped UTF-16 boundaries.
+            this.ReadSelection()
+            result.read_selection := true
             result.set_selection := true
             result.verify_selection := true
             if allowWrite {
@@ -586,6 +588,21 @@ class NSProviderUIA {
             result.drive_ready := false
         }
         return result
+    }
+
+    Begin() {
+        state := this.ReadState()
+        return {hwnd:this.Hwnd, text:state.text, length:state.length,
+            snapshot_length:state.snapshot_length, anchor:state.anchor, cursor:state.cursor}
+    }
+
+    ReadState() {
+        text := this.Document.GetText(-1)
+        if (StrLen(text) != this.SnapshotLength)
+            throw Error("UIA 文档长度在建立会话后发生变化")
+        sel := this.ReadSelection()
+        return {text:text, length:StrLen(text), snapshot_length:StrLen(text),
+            anchor:sel.start, cursor:sel.end}
     }
 
     BuildCoordinateMap(text) {
@@ -652,12 +669,15 @@ class NSProviderUIA {
         }
         try {
             range := this.Document.Clone()
+            range.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.Start, this.Document, UIA.TextPatternRangeEndpoint.Start)
             range.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, this.Document, UIA.TextPatternRangeEndpoint.Start)
             low := Min(anchor,cursor), high := Max(anchor,cursor)
-            if (low > 0)
+            if (low > 0) {
+                range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.Start, UIA.TextUnit.Character, this.OffsetToUnit[low])
                 range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, this.OffsetToUnit[low])
-            if (high > 0)
-                range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, this.OffsetToUnit[high])
+            }
+            if (high > low)
+                range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, this.OffsetToUnit[high] - this.OffsetToUnit[low])
             range.Select()
             actual := this.ReadSelection()
             if (actual.start != low || actual.end != high) {
