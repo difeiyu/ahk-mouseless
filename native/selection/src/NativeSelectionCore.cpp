@@ -1,10 +1,18 @@
 #include "NativeSelectionCore.h"
+
 #include <algorithm>
 #include <string>
-#include <vector>
 
 namespace {
-enum class Provider { None, Win32Edit, Win32RichEdit, Keyboard };
+constexpr UINT kTimeoutMs = 700;
+constexpr DWORD kProcessAccess = PROCESS_VM_OPERATION | PROCESS_VM_READ |
+                                 PROCESS_VM_WRITE | PROCESS_QUERY_LIMITED_INFORMATION;
+constexpr UINT kEmGetSel = 0x00B0;
+constexpr UINT kEmSetSel = 0x00B1;
+constexpr UINT kEmExGetSel = 0x0434;
+constexpr UINT kEmExSetSel = 0x0437;
+
+enum class Provider { None, Edit, RichEdit, Keyboard };
 struct Session {
     Provider provider{Provider::None};
     HWND hwnd{};
@@ -12,221 +20,347 @@ struct Session {
     DWORD pid{};
     LONG anchor{};
     LONG active{};
-    bool hasKnownSelection{};
+    int lastVirtualKey{VK_RIGHT};
 };
 Session g;
 std::wstring g_error;
+struct CharRange { LONG minimum; LONG maximum; };
 
 void put(wchar_t* out, int cap, const std::wstring& value) {
-    if (!out || cap <= 0) return;
-    wcsncpy_s(out, static_cast<size_t>(cap), value.c_str(), _TRUNCATE);
+    if (out && cap > 0) wcsncpy_s(out, static_cast<size_t>(cap), value.c_str(), _TRUNCATE);
 }
-std::wstring className(HWND h) {
-    wchar_t b[256]{};
-    GetClassNameW(h, b, 255);
-    return b;
+std::wstring className(HWND hwnd) {
+    wchar_t buffer[256]{};
+    const int count = GetClassNameW(hwnd, buffer, 255);
+    return count > 0 ? std::wstring(buffer, static_cast<size_t>(count)) : L"";
 }
-HWND focusedWindow(HWND* foreground, DWORD* pid) {
+HWND focusedWindow(HWND* foreground) {
     HWND fg = GetForegroundWindow();
     if (foreground) *foreground = fg;
-    DWORD p = 0;
-    DWORD tid = fg ? GetWindowThreadProcessId(fg, &p) : 0;
-    if (pid) *pid = p;
-    GUITHREADINFO gi{sizeof(gi)};
-    if (tid && GetGUIThreadInfo(tid, &gi) && gi.hwndFocus) return gi.hwndFocus;
+    if (!fg) return nullptr;
+    const DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+    GUITHREADINFO info{sizeof(info)};
+    if (tid && GetGUIThreadInfo(tid, &info) && info.hwndFocus) return info.hwndFocus;
     return fg;
 }
-bool isRichEdit(const std::wstring& c) {
-    return c.rfind(L"RICHEDIT", 0) == 0 || c.rfind(L"RichEdit", 0) == 0;
+bool isRichEdit(const std::wstring& name) {
+    return name.rfind(L"RICHEDIT", 0) == 0 || name.rfind(L"RichEdit", 0) == 0;
 }
-bool send(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT* result = nullptr) {
-    DWORD_PTR r = 0;
-    if (!SendMessageTimeoutW(h, msg, wp, lp, SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, &r))
-        return false;
-    if (result) *result = static_cast<LRESULT>(r);
+bool send(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, LRESULT* result = nullptr) {
+    DWORD_PTR value = 0;
+    if (!SendMessageTimeoutW(hwnd, message, wp, lp,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK, kTimeoutMs, &value)) return false;
+    if (result) *result = static_cast<LRESULT>(value);
     return true;
 }
-bool readSelection(LONG& a, LONG& b) {
-    if (!g.hwnd || !IsWindow(g.hwnd)) return false;
-    DWORD_PTR start = 0, end = 0;
-    if (!SendMessageTimeoutW(g.hwnd, EM_GETSEL,
-          reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end),
-          SMTO_ABORTIFHUNG | SMTO_BLOCK, 500, nullptr)) return false;
-    a = static_cast<LONG>(start); b = static_cast<LONG>(end);
-    return true;
+bool sameBitness(HANDLE process) {
+    using IsWow64Process2Fn = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    const auto kernel = GetModuleHandleW(L"kernel32.dll");
+    const auto fn = reinterpret_cast<IsWow64Process2Fn>(GetProcAddress(kernel, "IsWow64Process2"));
+    if (fn) {
+        USHORT selfProcess = 0, selfNative = 0, targetProcess = 0, targetNative = 0;
+        if (!fn(GetCurrentProcess(), &selfProcess, &selfNative) ||
+            !fn(process, &targetProcess, &targetNative)) return false;
+        const USHORT selfMachine = selfProcess == IMAGE_FILE_MACHINE_UNKNOWN ? selfNative : selfProcess;
+        const USHORT targetMachine = targetProcess == IMAGE_FILE_MACHINE_UNKNOWN ? targetNative : targetProcess;
+        return selfMachine == targetMachine;
+    }
+    BOOL selfWow = FALSE, targetWow = FALSE;
+    if (!IsWow64Process(GetCurrentProcess(), &selfWow) ||
+        !IsWow64Process(process, &targetWow)) return false;
+    return selfWow == targetWow;
 }
-bool setSelection(LONG a, LONG b) {
-    if (!g.hwnd || !IsWindow(g.hwnd)) return false;
-    return send(g.hwnd, EM_SETSEL, static_cast<WPARAM>(a), static_cast<LPARAM>(b));
+class RemoteBuffer {
+public:
+    explicit RemoteBuffer(DWORD pid, SIZE_T size) {
+        process_ = OpenProcess(kProcessAccess, FALSE, pid);
+        if (!process_) { error_ = L"OpenProcess 失败（权限/UIPI 或进程已退出）"; return; }
+        if (!sameBitness(process_)) {
+            error_ = L"目标进程与 NativeSelectionCore 位数不同；拒绝传递远程指针";
+            CloseHandle(process_); process_ = nullptr; return;
+        }
+        address_ = VirtualAllocEx(process_, nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!address_) {
+            error_ = L"VirtualAllocEx 失败，无法分配目标进程缓冲区";
+            CloseHandle(process_); process_ = nullptr;
+        }
+    }
+    ~RemoteBuffer() {
+        if (address_ && process_) VirtualFreeEx(process_, address_, 0, MEM_RELEASE);
+        if (process_) CloseHandle(process_);
+    }
+    RemoteBuffer(const RemoteBuffer&) = delete;
+    RemoteBuffer& operator=(const RemoteBuffer&) = delete;
+    explicit operator bool() const { return process_ && address_; }
+    void* address() const { return address_; }
+    void* at(SIZE_T offset) const { return static_cast<BYTE*>(address_) + offset; }
+    const std::wstring& error() const { return error_; }
+    bool write(const void* data, SIZE_T bytes) {
+        SIZE_T written = 0;
+        return WriteProcessMemory(process_, address_, data, bytes, &written) && written == bytes;
+    }
+    bool read(void* data, SIZE_T bytes) {
+        SIZE_T count = 0;
+        return ReadProcessMemory(process_, address_, data, bytes, &count) && count == bytes;
+    }
+    void abandon() { address_ = nullptr; } // Keep memory alive if a timed-out target may still dereference it.
+private:
+    HANDLE process_{};
+    void* address_{};
+    std::wstring error_;
+};
+bool readSelection(LONG& start, LONG& end) {
+    if (!g.hwnd || !IsWindow(g.hwnd)) { g_error = L"目标 HWND 已失效"; return false; }
+    if (g.provider == Provider::Edit) {
+        // EM_GETSEL is below WM_USER; SendMessage performs system message
+        // marshalling for cross-process pointer parameters. The API writes
+        // DWORD values, not pointer-sized integers.
+        DWORD nativeStart = 0, nativeEnd = 0;
+        if (!send(g.hwnd, kEmGetSel,
+                  reinterpret_cast<WPARAM>(&nativeStart),
+                  reinterpret_cast<LPARAM>(&nativeEnd))) {
+            g_error = L"EM_GETSEL 超时或目标窗口无响应"; return false;
+        }
+        start = static_cast<LONG>(nativeStart);
+        end = static_cast<LONG>(nativeEnd);
+        return true;
+    }
+    if (g.provider == Provider::RichEdit) {
+        RemoteBuffer remote(g.pid, sizeof(DWORD) * 2);
+        if (!remote) { g_error = remote.error(); return false; }
+        CharRange range{};
+        if (!remote.write(&range, sizeof(range))) {
+            g_error = L"初始化 RichEdit CHARRANGE 缓冲区失败"; return false;
+        }
+        if (!send(g.hwnd, kEmExGetSel, 0, reinterpret_cast<LPARAM>(remote.address()))) {
+            remote.abandon();
+            g_error = L"EM_EXGETSEL 超时；为避免目标线程继续访问时发生悬空指针，保留了远程缓冲区";
+            return false;
+        }
+        if (!remote.read(&range, sizeof(range))) {
+            g_error = L"ReadProcessMemory 读取 RichEdit CHARRANGE 失败"; return false;
+        }
+        start = range.minimum; end = range.maximum;
+        return true;
+    }
+    g_error = L"Keyboard Provider 不提供可读取的选区坐标";
+    return false;
+}
+bool writeSelection(LONG start, LONG end) {
+    if (!g.hwnd || !IsWindow(g.hwnd)) { g_error = L"目标 HWND 已失效"; return false; }
+    if (g.provider == Provider::Edit)
+        return send(g.hwnd, kEmSetSel, static_cast<WPARAM>(start), static_cast<LPARAM>(end));
+    if (g.provider == Provider::RichEdit) {
+        RemoteBuffer remote(g.pid, sizeof(CharRange));
+        if (!remote) { g_error = remote.error(); return false; }
+        const CharRange range{start, end};
+        if (!remote.write(&range, sizeof(range))) {
+            g_error = L"WriteProcessMemory 写入 RichEdit CHARRANGE 失败"; return false;
+        }
+        if (!send(g.hwnd, kEmExSetSel, 0, reinterpret_cast<LPARAM>(remote.address()))) {
+            remote.abandon();
+            g_error = L"EM_EXSETSEL 超时；为避免目标线程继续访问时发生悬空指针，保留了远程缓冲区";
+            return false;
+        }
+        return true;
+    }
+    g_error = L"当前 Provider 不支持直接写入选区";
+    return false;
 }
 bool sameFocus() {
-    HWND fg{};
-    DWORD pid{};
-    HWND h = focusedWindow(&fg, &pid);
-    return h == g.hwnd && fg == g.foreground && pid == g.pid;
+    HWND foreground{};
+    const HWND focused = focusedWindow(&foreground);
+    DWORD pid = 0;
+    if (focused) GetWindowThreadProcessId(focused, &pid);
+    return focused == g.hwnd && foreground == g.foreground && pid == g.pid;
 }
-bool key(int vk, bool shift) {
+bool sendKey(int virtualKey, bool shift, bool control = false) {
     if (!sameFocus()) { g_error = L"焦点已离开 Visual 目标控件"; return false; }
-    INPUT in[2]{};
-    UINT n = 0;
+    INPUT down[3]{};
+    UINT count = 0;
+    if (control) { down[count].type = INPUT_KEYBOARD; down[count++].ki.wVk = VK_CONTROL; }
+    if (shift) { down[count].type = INPUT_KEYBOARD; down[count++].ki.wVk = VK_SHIFT; }
+    down[count].type = INPUT_KEYBOARD; down[count++].ki.wVk = static_cast<WORD>(virtualKey);
+    const UINT sentDown = SendInput(count, down, sizeof(INPUT));
+    INPUT up[3]{};
+    UINT upCount = 0;
+    up[upCount].type = INPUT_KEYBOARD; up[upCount].ki.wVk = static_cast<WORD>(virtualKey);
+    up[upCount++].ki.dwFlags = KEYEVENTF_KEYUP;
     if (shift) {
-        in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = VK_SHIFT; ++n;
+        up[upCount].type = INPUT_KEYBOARD; up[upCount].ki.wVk = VK_SHIFT;
+        up[upCount++].ki.dwFlags = KEYEVENTF_KEYUP;
     }
-    in[n].type = INPUT_KEYBOARD; in[n].ki.wVk = static_cast<WORD>(vk); ++n;
-    if (SendInput(n, in, sizeof(INPUT)) != n) {
-        g_error = L"SendInput 按下按键失败（可能受 UIPI 完整性级别限制）";
-        return false;
+    if (control) {
+        up[upCount].type = INPUT_KEYBOARD; up[upCount].ki.wVk = VK_CONTROL;
+        up[upCount++].ki.dwFlags = KEYEVENTF_KEYUP;
     }
-    INPUT up[2]{};
-    UINT m = 0;
-    up[m].type = INPUT_KEYBOARD; up[m].ki.wVk = static_cast<WORD>(vk);
-    up[m].ki.dwFlags = KEYEVENTF_KEYUP; ++m;
-    if (shift) {
-        up[m].type = INPUT_KEYBOARD; up[m].ki.wVk = VK_SHIFT;
-        up[m].ki.dwFlags = KEYEVENTF_KEYUP; ++m;
-    }
-    if (SendInput(m, up, sizeof(INPUT)) != m) {
-        g_error = L"SendInput 释放按键失败";
+    const UINT sentUp = SendInput(upCount, up, sizeof(INPUT));
+    if (sentDown != count || sentUp != upCount) {
+        g_error = L"SendInput 按键注入不完整；已尝试释放修饰键（检查 UIPI/完整性级别）";
         return false;
     }
     return true;
+}
+bool refreshActiveFromNativeSelection() {
+    LONG start = 0, end = 0;
+    if (!readSelection(start, end)) return false;
+    if (start == end) { g.active = g.anchor; return true; }
+    if (start == g.anchor) { g.active = end; return true; }
+    if (end == g.anchor) { g.active = start; return true; }
+    g_error = L"选区端点不再包含本次 Visual 的 Anchor；检测到外部选区修改";
+    return false;
 }
 std::wstring providerName() {
     switch (g.provider) {
-      case Provider::Win32Edit: return L"Win32.Edit";
-      case Provider::Win32RichEdit: return L"Win32.RichEdit";
-      case Provider::Keyboard: return L"Keyboard.Native";
-      default: return L"None";
+        case Provider::Edit: return L"NativeCore.Win32.Edit";
+        case Provider::RichEdit: return L"NativeCore.Win32.RichEdit";
+        case Provider::Keyboard: return L"NativeCore.Keyboard";
+        default: return L"None";
     }
 }
-bool beginKeyboard(HWND h, HWND fg, DWORD pid) {
-    // Unknown controls are only safe to attach when Windows exposes a caret
-    // owned by the focused HWND. Existing selection direction is unknowable;
-    // refuse rather than silently replacing it.
-    GUITHREADINFO gi{sizeof(gi)};
-    DWORD tid = GetWindowThreadProcessId(fg, nullptr);
-    if (!tid || !GetGUIThreadInfo(tid, &gi) || gi.hwndCaret != h) {
+bool beginKeyboard(HWND hwnd, HWND foreground, DWORD pid) {
+    const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
+    GUITHREADINFO info{sizeof(info)};
+    if (!tid || !GetGUIThreadInfo(tid, &info) || info.hwndCaret != hwnd) {
         g_error = L"未知控件没有可确认的原生 Caret；拒绝猜测 Visual Anchor";
         return false;
     }
-    if (gi.rcCaret.right < gi.rcCaret.left || gi.rcCaret.bottom < gi.rcCaret.top) {
-        g_error = L"无法验证目标控件的 Caret 状态";
-        return false;
-    }
     g.provider = Provider::Keyboard;
-    g.hwnd = h; g.foreground = fg; g.pid = pid;
-    g.anchor = g.active = 0;
-    g.hasKnownSelection = false;
+    g.hwnd = hwnd; g.foreground = foreground; g.pid = pid;
+    g.anchor = g.active = 0; g.lastVirtualKey = VK_RIGHT;
+    return true;
+}
+bool sendCopyCut(bool cut) {
+    if (!sameFocus()) { g_error = L"焦点已离开 Visual 目标控件"; return false; }
+    INPUT input[4]{};
+    input[0].type = INPUT_KEYBOARD; input[0].ki.wVk = VK_CONTROL;
+    input[1].type = INPUT_KEYBOARD; input[1].ki.wVk = cut ? 'X' : 'C';
+    input[2].type = INPUT_KEYBOARD; input[2].ki.wVk = cut ? 'X' : 'C';
+    input[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    input[3].type = INPUT_KEYBOARD; input[3].ki.wVk = VK_CONTROL;
+    input[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    if (SendInput(4, input, sizeof(INPUT)) != 4) {
+        g_error = cut ? L"发送 Ctrl+X 失败" : L"发送 Ctrl+C 失败"; return false;
+    }
     return true;
 }
 }
 
-int __stdcall NS_Initialize(wchar_t* error, int cap) {
-    g_error.clear();
-    put(error, cap, L"");
-    return 1;
+int __stdcall NS_Initialize(wchar_t* error, int capacity) {
+    g_error.clear(); put(error, capacity, L""); return 1;
 }
-int __stdcall NS_Begin(wchar_t* provider, int providerCap, wchar_t* error, int errorCap) {
+int __stdcall NS_Begin(wchar_t* provider, int providerCapacity, wchar_t* error, int errorCapacity) {
     NS_End(); g_error.clear();
-    HWND fg{}; DWORD pid{};
-    HWND h = focusedWindow(&fg, &pid);
-    if (!h || !IsWindow(h)) { g_error = L"没有有效的焦点窗口"; goto fail; }
+    HWND foreground{};
+    HWND hwnd = focusedWindow(&foreground);
+    if (!hwnd || !IsWindow(hwnd)) { g_error = L"没有有效的焦点窗口"; goto fail; }
     {
-      const auto cls = className(h);
-      if (cls == L"Edit") {
-        g.provider = Provider::Win32Edit;
-        g.hwnd = h; g.foreground = fg; g.pid = pid;
-        if (!readSelection(g.anchor, g.active)) {
-          g_error = L"EM_GETSEL 读取失败"; goto fail;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        const auto cls = className(hwnd);
+        if (cls == L"Edit") {
+            g.provider = Provider::Edit; g.hwnd = hwnd; g.foreground = foreground; g.pid = pid;
+            LONG start = 0, end = 0;
+            if (!readSelection(start, end)) goto fail;
+            g.anchor = start; g.active = end;
+        } else if (isRichEdit(cls)) {
+            g.provider = Provider::RichEdit; g.hwnd = hwnd; g.foreground = foreground; g.pid = pid;
+            LONG start = 0, end = 0;
+            if (!readSelection(start, end)) goto fail;
+            g.anchor = start; g.active = end;
+        } else if (!beginKeyboard(hwnd, foreground, pid)) {
+            goto fail;
         }
-        g.hasKnownSelection = true;
-      } else if (isRichEdit(cls)) {
-        // RichEdit is not driven through a cross-process pointer. The keyboard
-        // provider is safer until remote CHARRANGE marshalling is enabled.
-        if (!beginKeyboard(h, fg, pid)) goto fail;
-      } else {
-        if (!beginKeyboard(h, fg, pid)) goto fail;
-      }
     }
-    put(provider, providerCap, providerName());
-    put(error, errorCap, L"");
+    put(provider, providerCapacity, providerName());
+    put(error, errorCapacity, L"");
     return 1;
 fail:
-    put(error, errorCap, g_error);
-    NS_End();
-    return 0;
+    put(error, errorCapacity, g_error); NS_End(); return 0;
 }
-int __stdcall NS_Move(int vk, wchar_t* error, int cap) {
+
+// Commands: 1 Left, 2 Right, 3 Up, 4 Down, 5 Home, 6 End,
+//           7 Ctrl+Left, 8 Ctrl+Right, 9 Ctrl+Right then Left (word end).
+int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     g_error.clear();
     if (g.provider == Provider::None || !sameFocus()) {
-      g_error = L"Visual 会话失效或焦点已变化"; put(error,cap,g_error); return 0;
+        g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
     }
-    if (g.provider == Provider::Win32Edit) {
-      LONG a{}, b{};
-      if (!readSelection(a,b)) { g_error=L"EM_GETSEL 读取失败"; put(error,cap,g_error); return 0; }
-      // Preserve the original anchor. EM_SETSEL accepts start > end.
-      LONG next = b;
-      switch (vk) {
-        case VK_LEFT: next = (std::max)(0L,b-1); break;
-        case VK_RIGHT: next = b+1; break;
-        case VK_UP: case VK_DOWN: case VK_HOME: case VK_END:
-          // Use native shift-navigation for vertical/line semantics. This
-          // avoids inventing visual-line geometry from a stale text snapshot.
-          if (!key(vk,true)) { put(error,cap,g_error); return 0; }
-          if (!readSelection(a,b)) { g_error=L"移动后无法回读 Edit 选区"; put(error,cap,g_error); return 0; }
-          put(error,cap,L""); return 1;
-        default: g_error=L"不支持的移动键"; put(error,cap,g_error); return 0;
-      }
-      if (!setSelection(a,next)) { g_error=L"EM_SETSEL 写入失败"; put(error,cap,g_error); return 0; }
-      LONG ra{}, rb{};
-      if (!readSelection(ra,rb) || (std::min)(ra,rb)!=(std::min)(a,next)
-          || (std::max)(ra,rb)!=(std::max)(a,next)) {
-        g_error=L"EM_SETSEL 后回读范围不一致"; put(error,cap,g_error); return 0;
-      }
-      put(error,cap,L""); return 1;
+    int vk = 0; bool control = false;
+    switch (command) {
+        case 1: vk = VK_LEFT; break;
+        case 2: vk = VK_RIGHT; break;
+        case 3: vk = VK_UP; break;
+        case 4: vk = VK_DOWN; break;
+        case 5: vk = VK_HOME; break;
+        case 6: vk = VK_END; break;
+        case 7: vk = VK_LEFT; control = true; break;
+        case 8: vk = VK_RIGHT; control = true; break;
+        case 9:
+            if (!sendKey(VK_RIGHT, true, true) || !sendKey(VK_LEFT, true, false)) {
+                put(error, capacity, g_error); return 0;
+            }
+            vk = VK_LEFT; break;
+        default:
+            g_error = L"未知的 Visual 移动命令"; put(error, capacity, g_error); return 0;
     }
-    if (g.provider == Provider::Keyboard) {
-      if (!key(vk,true)) { put(error,cap,g_error); return 0; }
-      put(error,cap,L""); return 1;
+    if (command != 9 && !sendKey(vk, true, control)) {
+        put(error, capacity, g_error); return 0;
     }
-    g_error=L"当前 Provider 不支持移动"; put(error,cap,g_error); return 0;
+    g.lastVirtualKey = vk;
+    if (g.provider != Provider::Keyboard && !refreshActiveFromNativeSelection()) {
+        put(error, capacity, g_error); return 0;
+    }
+    put(error, capacity, L""); return 1;
 }
-int __stdcall NS_Collapse(wchar_t* error, int cap) {
+int __stdcall NS_SelectLine(wchar_t* error, int capacity) {
     g_error.clear();
-    if (g.provider == Provider::Win32Edit) {
-      LONG a{},b{};
-      if (!readSelection(a,b) || !setSelection(b,b)) {
-        g_error=L"无法折叠 Edit 选区"; put(error,cap,g_error); return 0;
-      }
-      put(error,cap,L""); return 1;
+    if (g.provider == Provider::None || !sameFocus()) {
+        g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
     }
-    if (g.provider == Provider::Keyboard) {
-      if (!key(VK_RIGHT,false)) { put(error,cap,g_error); return 0; }
-      put(error,cap,L""); return 1;
+    if (g.provider != Provider::Keyboard) {
+        if (!writeSelection(g.active, g.active)) { put(error, capacity, g_error); return 0; }
     }
-    g_error=L"无法折叠当前选区"; put(error,cap,g_error); return 0;
+    if (!sendKey(VK_HOME, false)) { put(error, capacity, g_error); return 0; }
+    if (g.provider != Provider::Keyboard) {
+        LONG start = 0, end = 0;
+        if (!readSelection(start, end) || start != end) {
+            g_error = L"Home 后无法确认行首 Caret"; put(error, capacity, g_error); return 0;
+        }
+        g.anchor = g.active = start;
+    }
+    if (!sendKey(VK_END, true)) { put(error, capacity, g_error); return 0; }
+    if (g.provider != Provider::Keyboard && !refreshActiveFromNativeSelection()) {
+        put(error, capacity, g_error); return 0;
+    }
+    g.lastVirtualKey = VK_END;
+    put(error, capacity, L""); return 1;
 }
-int __stdcall NS_Copy(wchar_t* error, int cap) {
+int __stdcall NS_Collapse(wchar_t* error, int capacity) {
     g_error.clear();
-    if (!sameFocus()) { g_error=L"焦点已离开 Visual 目标"; put(error,cap,g_error); return 0; }
-    INPUT in[4]{};
-    in[0].type=INPUT_KEYBOARD; in[0].ki.wVk=VK_CONTROL;
-    in[1].type=INPUT_KEYBOARD; in[1].ki.wVk='C';
-    in[2].type=INPUT_KEYBOARD; in[2].ki.wVk='C'; in[2].ki.dwFlags=KEYEVENTF_KEYUP;
-    in[3].type=INPUT_KEYBOARD; in[3].ki.wVk=VK_CONTROL; in[3].ki.dwFlags=KEYEVENTF_KEYUP;
-    if (SendInput(4,in,sizeof(INPUT))!=4) { g_error=L"发送 Ctrl+C 失败"; put(error,cap,g_error); return 0; }
-    put(error,cap,L""); return 1;
+    if (g.provider == Provider::None || !sameFocus()) {
+        g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
+    }
+    if (g.provider == Provider::Edit || g.provider == Provider::RichEdit) {
+        if (!writeSelection(g.active, g.active)) { put(error, capacity, g_error); return 0; }
+        LONG start = -1, end = -1;
+        if (!readSelection(start, end) || start != g.active || end != g.active) {
+            if (g_error.empty()) g_error = L"折叠选区后回读位置不一致";
+            put(error, capacity, g_error); return 0;
+        }
+        g.anchor = g.active;
+    } else if (!sendKey(g.lastVirtualKey, false)) {
+        put(error, capacity, g_error); return 0;
+    }
+    put(error, capacity, L""); return 1;
 }
-int __stdcall NS_Cut(wchar_t* error, int cap) {
-    g_error.clear();
-    if (!sameFocus()) { g_error=L"焦点已离开 Visual 目标"; put(error,cap,g_error); return 0; }
-    INPUT in[4]{};
-    in[0].type=INPUT_KEYBOARD; in[0].ki.wVk=VK_CONTROL;
-    in[1].type=INPUT_KEYBOARD; in[1].ki.wVk='X';
-    in[2].type=INPUT_KEYBOARD; in[2].ki.wVk='X'; in[2].ki.dwFlags=KEYEVENTF_KEYUP;
-    in[3].type=INPUT_KEYBOARD; in[3].ki.wVk=VK_CONTROL; in[3].ki.dwFlags=KEYEVENTF_KEYUP;
-    if (SendInput(4,in,sizeof(INPUT))!=4) { g_error=L"发送 Ctrl+X 失败"; put(error,cap,g_error); return 0; }
-    put(error,cap,L""); return 1;
+int __stdcall NS_Copy(wchar_t* error, int capacity) {
+    g_error.clear(); const bool ok = sendCopyCut(false);
+    put(error, capacity, ok ? L"" : g_error); return ok ? 1 : 0;
+}
+int __stdcall NS_Cut(wchar_t* error, int capacity) {
+    g_error.clear(); const bool ok = sendCopyCut(true);
+    put(error, capacity, ok ? L"" : g_error); return ok ? 1 : 0;
 }
 void __stdcall NS_End() { g = {}; g_error.clear(); }
-int __stdcall NS_IsActive() { return g.provider != Provider::None; }
+int __stdcall NS_IsActive() { return g.provider != Provider::None ? 1 : 0; }
