@@ -1,0 +1,19 @@
+name: Native Selection Core
+on:
+  push:
+    paths:
+      - "native/selection/**"
+      - ".github/workflows/native-selection.yml"
+  pull_request:
+    paths:
+      - "native/selection/**"
+      - ".github/workflows/native-selection.yml"
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S native/selection -B build/native-selection -A x64
+      - name: Build
+        run: cmake --build build/native-selection --config Release
