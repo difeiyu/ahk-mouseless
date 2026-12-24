@@ -16,30 +16,24 @@ The AutoHotkey facade loads this path automatically. You can also set
 
 ## Current providers
 
-- **Win32 Edit**: reads selection with `EM_GETSEL` and writes collapsed
-  positions with `EM_SETSEL`. `EM_GETSEL` uses DWORD pointer outputs and is
-  a system message below `WM_USER`, so SendMessage handles its cross-process
-  parameter marshalling.
-- **Win32 RichEdit**: uses remote process memory for `CHARRANGE` passed to
-  `EM_EXGETSEL` / `EM_EXSETSEL`, which are above `WM_USER`.
+- **Win32 Edit** and **Win32 RichEdit**: read the selection with `EM_GETSEL`
+  using its full 32-bit `DWORD*` outputs. `EM_GETSEL` is below `WM_USER`, so
+  `SendMessage` performs the system cross-process parameter marshalling.
+- Both providers use the control's native Shift+navigation behavior for
+  movement, and ordinary Left/Right for collapsing to the verified active end.
 - **Keyboard.Native**: fallback only when the focused HWND owns a verifiable
   native caret. It cannot independently read arbitrary text or recover the
   direction of a pre-existing selection.
 
-For Edit and RichEdit, the API range does not itself identify the active end.
-At Visual startup, the core probes direction with a temporary native
-Shift+Arrow step, infers contraction versus expansion, reverses the step,
-and verifies that the original range was restored. If direction cannot be
-determined or restored, startup fails instead of guessing.
+`EM_GETSEL` reports range geometry, not anchor/active direction. At Visual
+startup, the core probes direction with a temporary native Shift+Arrow step,
+infers contraction versus expansion, reverses that step, and verifies that
+the original range was restored. If direction cannot be determined or
+restored, startup fails instead of guessing.
 
-All providers use the target control's native Shift+navigation behavior for
-movement. This delegates grapheme/line/word navigation to the application
-instead of reconstructing it from a stale external text snapshot.
-
-RichEdit remote pointers are used only after checking target/DLL architecture.
-If a RichEdit message times out, the tiny remote buffer is intentionally left
-allocated in the target process because the target thread may still be using it.
-Access failures, cross-bitness and unsupported controls are explicit failures.
+Native keyboard movement delegates grapheme/line/word navigation to the
+application instead of reconstructing it from a stale external text snapshot.
+This also avoids cross-process pointer buffers and cross-bitness restrictions.
 
 ## AutoHotkey integration
 
@@ -52,7 +46,8 @@ UIA TextPattern selection providers are no longer part of the runtime path.
 Browser/DOM Selection and Native Messaging are not implemented in this stage.
 Unknown controls are accepted only when Windows exposes a native caret for the
 focused HWND. UIPI, elevated processes, protected controls and custom keyboard
-handling can prevent operation.
+handling can prevent operation. The generic Keyboard provider cannot verify an
+existing selection's direction before the first movement.
 
 Build success is not runtime compatibility proof. Validate on real Edit,
 RichEdit and target applications before enabling this as a default path.
