@@ -869,7 +869,10 @@ class NSProviderUIA {
             shown := ch = "`r" ? "<CR>" : ch = "`n" ? "<LF>" : ch = "`t" ? "<TAB>" : ch
             parts.Push((index - 1) ":" Format("U+{:04X}", code) "='" shown "'")
         }
-        return "[" . (parts.Length ? StrJoin(parts, ",") : "(empty)") . "]"
+        joined := ""
+        for part in parts
+            joined .= (joined = "" ? "" : ",") . part
+        return "[" . (joined = "" ? "(empty)" : joined) . "]"
     }
 
     ReadSelection() {
