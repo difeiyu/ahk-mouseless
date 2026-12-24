@@ -828,12 +828,23 @@ class NSProviderUIA {
             range.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.Start, this.Document, UIA.TextPatternRangeEndpoint.Start)
             range.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, this.Document, UIA.TextPatternRangeEndpoint.Start)
             low := Min(anchor,cursor), high := Max(anchor,cursor)
-            if (low > 0) {
-                range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.Start, UIA.TextUnit.Character, this.OffsetToUnit[low])
-                range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, this.OffsetToUnit[low])
+            ; Move End first, then Start. Moving Start beyond a collapsed End
+            ; makes UIA advance End with it; moving End afterward would apply
+            ; the lower offset twice and produce the wrong range.
+            highUnit := this.OffsetToUnit[high]
+            if (highUnit > 0) {
+                moved := range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End,
+                    UIA.TextUnit.Character, highUnit)
+                if (moved != highUnit)
+                    throw Error("UIA Range End 移动不完整：" moved "/" highUnit)
             }
-            if (high > low)
-                range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, this.OffsetToUnit[high] - this.OffsetToUnit[low])
+            lowUnit := this.OffsetToUnit[low]
+            if (lowUnit > 0) {
+                moved := range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.Start,
+                    UIA.TextUnit.Character, lowUnit)
+                if (moved != lowUnit)
+                    throw Error("UIA Range Start 移动不完整：" moved "/" lowUnit)
+            }
             range.Select()
             actual := this.ReadSelection()
             if (actual.start != low || actual.end != high) {
