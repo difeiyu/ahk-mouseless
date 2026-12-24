@@ -5,10 +5,7 @@
 
 namespace {
 constexpr UINT kTimeoutMs = 700;
-constexpr DWORD kProcessAccess = PROCESS_VM_OPERATION | PROCESS_VM_READ |
-                                 PROCESS_VM_WRITE | PROCESS_QUERY_LIMITED_INFORMATION;
 constexpr UINT kEmGetSel = 0x00B0;
-constexpr UINT kEmSetSel = 0x00B1;
 
 enum class Provider { None, Edit, RichEdit, Keyboard };
 struct Session {
