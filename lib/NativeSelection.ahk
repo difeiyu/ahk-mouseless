@@ -28,7 +28,7 @@ class NativeSelection {
         results := NativeSelection.ProbeAll(false)
         chosen := 0
         for result in results {
-            if result.drive_ready {
+            if result.runtime_ready {
                 chosen := result.provider
                 break
             }
@@ -80,7 +80,7 @@ class NativeSelection {
 
     static EmptyResult(name, detail) {
         return {name:name, detected:false, read_text:false, read_selection:false,
-            set_selection:false, verify_selection:false, drive_ready:false, detail:detail}
+            set_selection:false, verify_selection:false, runtime_ready:false, drive_ready:false, detail:detail}
     }
 
     static BestFailure(results) {
@@ -358,23 +358,23 @@ class NSProviderWin32 {
         ; Both protocols have documented, distinct selection messages. A same-selection
         ; write is reserved for explicit diagnostics; runtime eligibility is based on
         ; successful reads plus the protocol-specific implementation.
+        result.runtime_ready := result.detected && result.read_text && result.read_selection
         if allowWrite {
             try {
                 if !this.SetRawSelection(this.Anchor, this.Cursor)
                     throw Error("设置选区消息失败")
                 result.set_selection := true
                 after := this.ReadSelection()
-                result.verify_selection := after.start = this.Anchor && after.end = this.Cursor
+                result.verify_selection := this.Kind = "RichEdit"
+                    ? after.start = Min(this.Anchor,this.Cursor) && after.end = Max(this.Anchor,this.Cursor)
+                    : after.start = this.Anchor && after.end = this.Cursor
                 if !result.verify_selection
                     throw Error("选区回读与原值不一致")
             } catch as err {
                 result.detail := "设置/回读验证失败：" err.Message
             }
-        } else {
-            result.set_selection := true
-            result.verify_selection := true
         }
-        result.drive_ready := result.detected && result.read_text && result.read_selection
+        result.drive_ready := allowWrite && result.runtime_ready
             && result.set_selection && result.verify_selection
         if result.drive_ready
             result.detail := this.Kind = "Edit"
@@ -567,18 +567,18 @@ class NSProviderUIA {
             ; Validate that the live selection endpoints also land on mapped UTF-16 boundaries.
             this.ReadSelection()
             result.read_selection := true
-            result.set_selection := true
-            result.verify_selection := true
+            result.runtime_ready := result.read_text && result.read_selection
             if allowWrite {
                 ; The diagnostic selects the current normalized range and verifies it.
                 ; Runtime does not depend on direction preservation by UIA.
                 ranges[1].Select()
+                result.set_selection := true
                 after := this.Pattern.GetSelection()
                 result.verify_selection := after.Length >= 1
                     && ranges[1].CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, after[1], UIA.TextPatternRangeEndpoint.Start) = 0
                     && ranges[1].CompareEndpoints(UIA.TextPatternRangeEndpoint.End, after[1], UIA.TextPatternRangeEndpoint.End) = 0
             }
-            result.drive_ready := result.read_text && result.read_selection
+            result.drive_ready := allowWrite && result.runtime_ready
                 && result.set_selection && result.verify_selection
             result.detail .= result.drive_ready
                 ? "；UTF-16/Character 坐标映射通过，选区方向由 UIA 规范化"
