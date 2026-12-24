@@ -301,6 +301,10 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     LONG beforeStart = 0, beforeEnd = 0;
     const bool canReadBefore = g.provider != Provider::Keyboard &&
         readSelection(beforeStart, beforeEnd);
+    if (g.provider != Provider::Keyboard && !canReadBefore) {
+        put(error, capacity, g_error);
+        return 0;
+    }
 
     int vk = 0; bool control = false;
     switch (command) {
