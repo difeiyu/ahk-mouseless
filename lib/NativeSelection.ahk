@@ -817,7 +817,7 @@ class NSProviderUIA {
                 . "，下界比较=" lowerCmp
                 . "，最近上界偏移=" this.UnitToOffset[lo + 1]
                 . "，上界比较=" upperCmp
-                . "，下界附近 UTF-16=" this.DescribeUtf16Window(this.UnitToOffset[lo])
+                . "，下界附近 UTF-16=" this.DescribeUtf16Window(lo > 0 ? this.UnitToOffset[lo] : 0)
                 . "，上界附近 UTF-16=" this.DescribeUtf16Window(this.UnitToOffset[lo + 1])
                 . "，换行映射=" this.DescribeLineBreaks(this.SnapshotText)
                 . "，选区文本=[" StrReplace(StrReplace(endpointText, "`r", "<CR>"), "`n", "<LF>") "]")
