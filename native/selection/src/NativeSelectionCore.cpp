@@ -84,34 +84,50 @@ bool sameFocus() {
 }
 bool sendKey(int virtualKey, bool shift, bool control = false) {
     if (!sameFocus()) { g_error = L"焦点已离开 Visual 目标控件"; return false; }
-    INPUT down[3]{};
+
+    // Inject the complete chord in ONE SendInput call. Splitting key-down and
+    // key-up into separate calls permits unrelated physical input to be
+    // interleaved between the modifier and navigation key. A single INPUT
+    // array is inserted serially as one uninterrupted input stream.
+    INPUT events[6]{};
     UINT count = 0;
-    if (control) { down[count].type = INPUT_KEYBOARD; down[count++].ki.wVk = VK_CONTROL; }
-    if (shift) { down[count].type = INPUT_KEYBOARD; down[count++].ki.wVk = VK_SHIFT; }
-    down[count].type = INPUT_KEYBOARD; down[count++].ki.wVk = static_cast<WORD>(virtualKey);
-    const UINT sentDown = SendInput(count, down, sizeof(INPUT));
-    INPUT up[3]{};
-    UINT upCount = 0;
-    up[upCount].type = INPUT_KEYBOARD; up[upCount].ki.wVk = static_cast<WORD>(virtualKey);
-    up[upCount++].ki.dwFlags = KEYEVENTF_KEYUP;
-    if (shift) {
-        up[upCount].type = INPUT_KEYBOARD; up[upCount].ki.wVk = VK_SHIFT;
-        up[upCount++].ki.dwFlags = KEYEVENTF_KEYUP;
-    }
-    if (control) {
-        up[upCount].type = INPUT_KEYBOARD; up[upCount].ki.wVk = VK_CONTROL;
-        up[upCount++].ki.dwFlags = KEYEVENTF_KEYUP;
-    }
-    const UINT sentUp = SendInput(upCount, up, sizeof(INPUT));
-    if (sentDown != count || sentUp != upCount) {
-        g_error = L"SendInput 按键注入不完整；已尝试释放修饰键（检查 UIPI/完整性级别）";
+    auto key = [&](WORD vk, DWORD flags = 0) {
+        events[count].type = INPUT_KEYBOARD;
+        events[count].ki.wVk = vk;
+        events[count].ki.dwFlags = flags;
+        ++count;
+    };
+    if (control) key(VK_CONTROL);
+    if (shift) key(VK_SHIFT);
+    key(static_cast<WORD>(virtualKey));
+    key(static_cast<WORD>(virtualKey), KEYEVENTF_KEYUP);
+    if (shift) key(VK_SHIFT, KEYEVENTF_KEYUP);
+    if (control) key(VK_CONTROL, KEYEVENTF_KEYUP);
+
+    const UINT sent = SendInput(count, events, sizeof(INPUT));
+    if (sent != count) {
+        // SendInput may have accepted only a prefix. Release every key that
+        // could have been left logically down before returning the failure.
+        INPUT release[3]{};
+        UINT releaseCount = 0;
+        auto releaseKey = [&](WORD vk) {
+            release[releaseCount].type = INPUT_KEYBOARD;
+            release[releaseCount].ki.wVk = vk;
+            release[releaseCount].ki.dwFlags = KEYEVENTF_KEYUP;
+            ++releaseCount;
+        };
+        releaseKey(static_cast<WORD>(virtualKey));
+        if (shift) releaseKey(VK_SHIFT);
+        if (control) releaseKey(VK_CONTROL);
+        SendInput(releaseCount, release, sizeof(INPUT));
+        g_error = L"SendInput 注入不完整：已接受 " + std::to_wstring(sent) +
+            L"/" + std::to_wstring(count) +
+            L" 个事件；已尝试释放按键（检查 UIPI/完整性级别）";
         return false;
     }
-    // SendInput only queues the keyboard stream; it does not wait for the
-    // target UI thread to dispatch WM_KEYDOWN/WM_KEYUP. The caller often
-    // follows with a synchronous EM_GETSEL (a sent message), which can be
-    // serviced before queued keyboard input. Yield briefly so the target
-    // control can process the native navigation before any read-back.
+
+    // SendInput queues the input stream; it does not wait for the target
+    // window procedure. Keep a scheduling yield before synchronous read-back.
     Sleep(8);
     return true;
 }
@@ -183,7 +199,9 @@ bool refreshActiveFromNativeSelection() {
         // A collapsed range elsewhere means the control state diverged; do
         // not silently rewrite Active and conceal the mismatch.
         if (start != g.anchor) {
-            g_error = L"Shift 导航后选区意外折叠到 Anchor 之外；拒绝重置活动端";
+            g_error = L"Shift 导航后选区折叠到 Anchor 之外：Anchor=" +
+                std::to_wstring(g.anchor) + L"，回读 Caret=" +
+                std::to_wstring(start) + L"；拒绝伪造选区";
             return false;
         }
         g.active = start;
@@ -192,7 +210,10 @@ bool refreshActiveFromNativeSelection() {
     }
     if (start == g.anchor) { g.active = end; g.hasSelection = true; return true; }
     if (end == g.anchor) { g.active = start; g.hasSelection = true; return true; }
-    g_error = L"选区端点不再包含本次 Visual 的 Anchor；检测到外部选区修改";
+    g_error = L"选区端点不再包含 Visual Anchor：Anchor=" +
+        std::to_wstring(g.anchor) + L"，回读范围=[" +
+        std::to_wstring(start) + L"," + std::to_wstring(end) +
+        L"]；Provider=" + providerName();
     return false;
 }
 std::wstring providerName() {
