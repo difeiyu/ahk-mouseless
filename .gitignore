@@ -17,6 +17,7 @@ fire.log
 
 /docs/
 !/docs/demo.mp4
+!/docs/demo.gif
 
 # 系统垃圾
 Thumbs.db
@@ -40,3 +41,4 @@ match.ini
 __pycache__/
 *.pyc
 
+/neru-segment-rs-neru-port/

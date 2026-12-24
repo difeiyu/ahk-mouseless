@@ -70,17 +70,37 @@ class Tray {
         Events.Bind("blur", "class:*NotifyIconOverflowWindow*", Tray.Hide)
     }
 
+    ; 清掉工具条里"当前选中的那个图标"（TB_SETHOTITEM = WM_USER+72，wParam=-1 表示清空）。
+    ;
+    ; 为什么必须清（本机实测，Win10 19045）：
+    ;   溢出窗里的 ToolbarWindow32(525262) 是 explorer 的**常驻子窗口**，它的
+    ;   hot item（"选中框停在第几个图标"）不会随着 ShowWindow/Hide 复位——
+    ;   实测人为设成 3 之后，连续 3 轮「关闭 → 重新打开」读回来都是 hot=3；
+    ;   清成 -1 之后，再开关 2 轮读回来仍是 hot=-1。也就是说这个残留状态
+    ;   会一直带到下一次打开，随后和原生的 Win+B → Enter 那条路互相打架
+    ;   （用户现象：有了残留选中，之后再 Win+B+Enter 就打不开溢出窗）。
+    ;   所以在收窗之前把它复位，让系统回到"什么都没选"的干净状态。
+    ;
+    ; 只用两个 Win32 调用，不依赖 explorer 的私有结构：
+    ;   FindWindowEx(溢出窗, "ToolbarWindow32") → SendMessage(TB_SETHOTITEM, -1)。
+    static ClearSelection() {
+        if !(hw := WinExist("ahk_class NotifyIconOverflowWindow"))
+            return false
+        if !(tb := DllCall("FindWindowEx", "Ptr", hw, "Ptr", 0, "Str", "ToolbarWindow32", "Ptr", 0, "Ptr"))
+            return false
+        DllCall("SendMessage", "Ptr", tb, "UInt", 0x448, "Ptr", -1, "Ptr", 0, "Ptr")
+        return true
+    }
+
     static LeftClick() {
         SendInput("{Enter}")
-
-        if WinExist("ahk_class NotifyIconOverflowWindow") {
-            WinHide("ahk_class NotifyIconOverflowWindow")
-        }
+        Tray.Hide()
 
     }
 
     static Hide() {
         if WinExist("ahk_class NotifyIconOverflowWindow") {
+            Tray.ClearSelection()
             WinHide("ahk_class NotifyIconOverflowWindow")
         }
     }

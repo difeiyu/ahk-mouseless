@@ -30,6 +30,7 @@ SetTitleMatchMode 2
 #Include modules\Caret.ahk
 #Include modules\Tray.ahk
 #Include modules\powertoys-peek.ahk
+#Include modules\Hint.ahk
 #Include lib\SettingsGui.ahk
 
 ; 托盘单击 = 打开设置台（用户选定）；双击保持 AHK 默认行为
