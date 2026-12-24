@@ -9,7 +9,6 @@
 
 ; 依赖 UIA.ahk（放在脚本根目录）。注意 v2 的相对 #Include 是按"本文件所在目录"
 ; 解析的文件，所以在 modules\ 里必须写 ..\UIA.ahk，写成 UIA.ahk 会找不到。
-#Include ..\UIA.ahk
 
 class Explorer {
     static GGMs := 300

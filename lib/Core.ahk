@@ -1546,60 +1546,69 @@ Modules.Register(@CLS@)
 
 
 ; ============================================================
-; ModeBar —— 顶部模式条（normal 绿 / visual 紫）
-;
-; 为什么不用 ToolTip：ToolTip 跟着鼠标跑，而 normal/visual 恰恰是"在用键盘
-; 操作别处"的场景，提示跟到屏幕角落就白写了。这里是一条贴屏幕上边、居中的细条：
-;   · 不抢焦点（WS_EX_NOACTIVATE + Show "NA"）
-;   · 鼠标穿透（WS_EX_TRANSPARENT），点它等于点下面的窗口
-;   · 不进任务栏（+ToolWindow）、不进 Alt+Tab
-;
-; 放在 Core 里而不是单独一个 lib 文件：入口漏 #Include 时会变成运行期
-; "class 未定义"（v1.4.1 实测把两个老测试挂住了）。Core 是每个入口必引的，
-; 放这里就再也不会漏。
+; ModeBar —— 顶部模式条
 ; ============================================================
-
 class ModeBar {
     static Gui := 0
+    static Dot := 0
+    static Label := 0
     static State := ""
-    static W := 360                  ; 条宽
-    static H := 8                    ; 条高
-    static Alpha := 235
-    static Color := {normal: "35C759", visual: "AF52DE"}
+    static W := 156
+    static H := 34
+    static Colors := Map(
+        "normal", "35C759",
+        "visual", "AF52DE",
+        "hint", "FF9F0A"
+    )
+    static Captions := Map(
+        "normal", "NORMAL",
+        "visual", "VISUAL",
+        "hint", "HINT"
+    )
 
-    ; state: "normal" / "visual" / 其它（= 隐藏；自定义模式请传 color）
     static Show(state, color := "") {
-        c := ""
-        if (state = "normal")
-            c := ModeBar.Color.normal
-        else if (state = "visual")
-            c := ModeBar.Color.visual
-        else if (color != "")
-            c := color
+        c := ModeBar.Colors.Has(state) ? ModeBar.Colors[state] : color
         if (c = "")
             return ModeBar.Hide()
 
         ModeBar.State := state
-        if (App.DryRun)              ; 自检里绝不开窗口
+        if App.DryRun
             return 1
 
-        if (!ModeBar.Gui) {
+        if !ModeBar.Gui {
             ModeBar.Gui := Gui("-Caption +AlwaysOnTop +ToolWindow", "ModeBar")
             ModeBar.Gui.MarginX := 0
             ModeBar.Gui.MarginY := 0
-            WinSetExStyle("+0x08000000", ModeBar.Gui)     ; WS_EX_NOACTIVATE
-            WinSetExStyle("+0x00000020", ModeBar.Gui)     ; WS_EX_TRANSPARENT
+            ModeBar.Gui.BackColor := "24272D"
+            ModeBar.Dot := ModeBar.Gui.Add("Text", "x12 y0 w18 h34 Center 0x200", "⚫")
+            ModeBar.Label := ModeBar.Gui.Add("Text", "x34 y0 w110 h34 Center 0x200 cF5F6F8", "")
+            ModeBar.Dot.SetFont("s9 bold", "Segoe UI Symbol")
+            ModeBar.Label.SetFont("s9 bold", "Segoe UI")
+            WinSetExStyle("+0x08000000", ModeBar.Gui.Hwnd) ; WS_EX_NOACTIVATE
+            WinSetExStyle("+0x00000020", ModeBar.Gui.Hwnd) ; WS_EX_TRANSPARENT
+            WinSetRegion("0-0 W" ModeBar.W " H" ModeBar.H " R17-17", ModeBar.Gui.Hwnd)
         }
-        ModeBar.Gui.BackColor := c
+
+        ModeBar.Dot.SetFont("s9 bold c" c, "Segoe UI Symbol")
+        ModeBar.Label.Text := ModeBar.Captions.Has(state) ? ModeBar.Captions[state] : StrUpper(state)
+
         x := (A_ScreenWidth - ModeBar.W) // 2
-        ModeBar.Gui.Show("NA x" x " y0 w" ModeBar.W " h" ModeBar.H)
-        try WinSetTransparent(ModeBar.Alpha, ModeBar.Gui)
+        y := 12
+        try {
+            monitor := MonitorGetFromWindow(WinExist("A"))
+            MonitorGet(monitor, &left, &top, &right, &bottom)
+            x := left + ((right - left) - ModeBar.W) // 2
+            y := top + 12
+        }
+
+        ModeBar.Gui.Show("NA x" x " y" y " w" ModeBar.W " h" ModeBar.H)
+        try WinSetTransparent(246, ModeBar.Gui.Hwnd)
         return 1
     }
 
     static Hide(*) {
         ModeBar.State := ""
-        if (ModeBar.Gui)
+        if ModeBar.Gui
             try ModeBar.Gui.Hide()
         return 1
     }
