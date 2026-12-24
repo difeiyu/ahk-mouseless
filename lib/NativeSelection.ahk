@@ -799,6 +799,31 @@ class NSProviderUIA {
             text:actual.GetText(-1)}
     }
 
+    DescribeLineBreaks(text) {
+        positions := [], i := 1
+        while (i <= StrLen(text)) {
+            ch := SubStr(text, i, 1)
+            if (ch = "`r" || ch = "`n") {
+                positions.Push(i - 1 ":" (ch = "`r" ? "CR" : "LF"))
+                if (positions.Length >= 20) {
+                    positions.Push("...")
+                    break
+                }
+                if (ch = "`r" && SubStr(text, i + 1, 1) = "`n")
+                    i += 1
+            }
+            i += 1
+        }
+        return positions.Length ? "[" . Join(positions, ",") . "]" : "(none)"
+    }
+
+    static Join(items, separator := ",") {
+        out := ""
+        for i, item in items
+            out .= (i > 1 ? separator : "") item
+        return out
+    }
+
     ReadSelection() {
         ranges := this.Pattern.GetSelection()
         if (ranges.Length < 1)
@@ -883,8 +908,12 @@ class NSProviderUIA {
                 }
             }
 
+            lineBreaks := this.DescribeLineBreaks(this.Document.GetText(-1))
             diag := "SupportedTextSelection=" supported
                 . " (None=0, Single=1, Multiple=2)"
+                . "；目标 UTF-16 偏移=[" low "," high "]"
+                . "，UIA Character unit=[" lowUnit "," highUnit "]"
+                . "；文档换行位置=" lineBreaks
                 . "；Select 前原生端点比较：Start=" preStartCmp "，End=" preEndCmp
                 . "；目标文本=[" StrReplace(StrReplace(targetText, "`r", "<CR>"), "`n", "<LF>") "]"
                 . "；立即回读：Start=" immediate.startCmp "，End=" immediate.endCmp
