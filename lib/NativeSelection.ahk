@@ -697,9 +697,28 @@ class NSProviderUIA {
 
             piece := one.GetText(-1)
             pieceLen := StrLen(piece)
-            if (pieceLen <= 0) {
-                this.MapError := "Character 移动后得到空文本；unit=" (unit + 1)
-                return false
+            if (pieceLen = 0) {
+                ; Some UIA providers expose zero-length Character units (for
+                ; example around formatting/line-boundary artifacts). They are
+                ; valid range movement only when the endpoint actually advanced.
+                endProgress := one.CompareEndpoints(endEp, cursor, endEp)
+                if (endProgress <= 0) {
+                    this.MapError := "Character 移动得到空文本且端点未前进；unit=" (unit + 1)
+                        . "，Move 返回=" moved
+                    return false
+                }
+                unit += 1
+                this.UnitToOffset.Push(offset)
+                this.OffsetToUnit[offset] := unit
+                cursor.MoveEndpointByRange(startEp, one, endEp)
+                cursor.MoveEndpointByRange(endEp, one, endEp)
+                if (unit > 1000000) {
+                    this.MapError := "UIA Character 数量超过安全上限"
+                    return false
+                }
+                if (afterEnd > 0)
+                    break
+                continue
             }
             if (pieceLen != 1) {
                 ; Diagnose whether the same span is also atomic when approached
@@ -926,9 +945,9 @@ class NSProviderUIA {
 
             delta := cursorUnit - fromUnit
             if (delta > 0)
-                Send("+{Right " delta "}")
+                SendInput("+{Right " delta "}")
             else if (delta < 0)
-                Send("+{Left " (-delta) "}")
+                SendInput("+{Left " (-delta) "}")
 
             ; Range geometry verifies the selected span. The direction is
             ; retained from the keyboard command and stored as driver state.
@@ -954,9 +973,22 @@ class NSProviderUIA {
                 (IsObject(actual) ? actual.start "," actual.end : "unavailable") "]"
             return false
         } catch as err {
-            this.Error := "UIA Selection Driver 失败：" err.Message
+            this.Error := "UIA Selection Driver 失败：" this.DescribeException(err)
             return false
         }
+    }
+
+    DescribeException(err) {
+        message := err.Message
+        try if (err.What != "")
+            message .= "；What=" err.What
+        try if (err.File != "")
+            message .= "；File=" err.File
+        try if (err.Line)
+            message .= "；Line=" err.Line
+        try if (err.Stack != "")
+            message .= "；Stack=" err.Stack
+        return message
     }
 
     Copy() {
