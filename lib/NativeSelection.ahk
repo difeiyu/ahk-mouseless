@@ -760,8 +760,34 @@ class NSProviderUIA {
             this.Document, UIA.TextPatternRangeEndpoint.Start)
         if (lo > 0)
             probe.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, lo)
-        if (probe.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, range, endpoint) != 0)
-            throw Error("UIA 端点不在已验证的 UTF-16 字符边界上")
+        endpointCmp := probe.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, range, endpoint)
+        if (endpointCmp != 0) {
+            ; Preserve the nearest validated boundaries and compare the endpoint
+            ; against the document limits. This distinguishes an endpoint outside
+            ; DocumentRange from one that lies inside a provider-defined Character.
+            lowerCmp := 0, upperCmp := 0
+            if (lo > 0) {
+                lower := this.Document.Clone()
+                lower.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End,
+                    this.Document, UIA.TextPatternRangeEndpoint.Start)
+                lower.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, lo - 1)
+                lowerCmp := lower.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, range, endpoint)
+            }
+            upperCmp := probe.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, range, endpoint)
+            startCmp := this.Document.CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, range, endpoint)
+            endCmp := this.Document.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, range, endpoint)
+            endpointText := ""
+            try endpointText := range.GetText(-1)
+            throw Error("UIA 端点不在已验证的 UTF-16 字符边界上"
+                . "；endpoint=" (endpoint = UIA.TextPatternRangeEndpoint.Start ? "Start" : "End")
+                . "，与文档起点比较=" startCmp
+                . "，与文档终点比较=" endCmp
+                . "，最近下界偏移=" (lo > 0 ? this.UnitToOffset[lo] : 0)
+                . "，下界比较=" lowerCmp
+                . "，最近上界偏移=" this.UnitToOffset[lo + 1]
+                . "，上界比较=" upperCmp
+                . "，选区文本=[" StrReplace(StrReplace(endpointText, "`r", "<CR>"), "`n", "<LF>") "]")
+        }
         return this.UnitToOffset[lo + 1]
     }
 
