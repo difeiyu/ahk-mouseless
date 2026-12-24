@@ -378,8 +378,12 @@ class NSProviderWin32 {
             && result.set_selection && result.verify_selection
         if result.drive_ready
             result.detail := this.Kind = "Edit"
-                ? "Edit 读写协议可用；运行时将以 UTF-16 快照偏移驱动"
-                : "RichEdit 专用 EM_EXGETSEL/EM_EXSETSEL 跨进程封送读取通过；运行时以 CHARRANGE 偏移驱动"
+                ? "Edit 读取、写入及回读通过；使用 UTF-16 快照偏移"
+                : "RichEdit EM_EXGETSEL/EM_EXSETSEL 跨进程封送及回读通过；使用 CHARRANGE 偏移"
+        else if result.runtime_ready && !allowWrite
+            result.detail := this.Kind = "Edit"
+                ? "Edit 读取通过；运行时协议可用，显式写入验证仅在诊断模式执行"
+                : "RichEdit 读取通过；运行时协议可用，显式写入验证仅在诊断模式执行"
         else if result.detail = ""
             result.detail := "Win32 文本接口未通过完整探测"
         return result
@@ -581,8 +585,10 @@ class NSProviderUIA {
             result.drive_ready := allowWrite && result.runtime_ready
                 && result.set_selection && result.verify_selection
             result.detail .= result.drive_ready
-                ? "；UTF-16/Character 坐标映射通过，选区方向由 UIA 规范化"
-                : "；UIA 选区写入回读验证失败"
+                ? "；UTF-16/Character 坐标映射及 Select 回读通过，选区方向由 UIA 规范化"
+                : result.runtime_ready && !allowWrite
+                    ? "；UTF-16/Character 坐标映射通过，运行时资格成立；显式 Select 验证仅在诊断模式执行"
+                    : "；UIA 选区写入回读验证失败"
         } catch as err {
             result.detail := "UIA 探测失败：" err.Message
             result.drive_ready := false
