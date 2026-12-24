@@ -25,13 +25,13 @@ class NativeSelection {
     static LoadCore() {
         if NativeSelection.CoreModule
             return true
-        root := A_ScriptDir
-        paths := [
-            EnvGet("NATIVE_SELECTION_CORE"),
-            root "\native\selection\bin\NativeSelectionCore.dll",
-            root "\build\native-selection\Release\NativeSelectionCore.dll",
-            root "\build\native-selection\NativeSelectionCore.dll"
-        ]
+        roots := [A_ScriptDir, A_ScriptDir "\..", A_ScriptDir "\..\.."]
+        paths := [EnvGet("NATIVE_SELECTION_CORE")]
+        for root in roots {
+            paths.Push(root "\native\selection\bin\NativeSelectionCore.dll")
+            paths.Push(root "\build\native-selection\Release\NativeSelectionCore.dll")
+            paths.Push(root "\build\native-selection\NativeSelectionCore.dll")
+        }
         for path in paths {
             if (path = "" || !FileExist(path))
                 continue
