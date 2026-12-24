@@ -648,12 +648,30 @@ class NSProviderUIA {
     }
 
     OffsetForEndpoint(range, endpoint) {
-        prefix := this.Document.Clone()
-        prefix.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, range, endpoint)
-        offset := StrLen(prefix.GetText(-1))
-        if !this.OffsetToUnit.Has(offset)
+        ; Find the endpoint's Character index with O(log N) COM comparisons.
+        ; Do not GetText() the entire prefix on every Visual movement.
+        lo := 0, hi := this.UnitToOffset.Length - 1
+        while (lo < hi) {
+            mid := (lo + hi) // 2
+            probe := this.Document.Clone()
+            probe.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End,
+                this.Document, UIA.TextPatternRangeEndpoint.Start)
+            if (mid > 0)
+                probe.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, mid)
+            cmp := probe.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, range, endpoint)
+            if (cmp < 0)
+                lo := mid + 1
+            else
+                hi := mid
+        }
+        probe := this.Document.Clone()
+        probe.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End,
+            this.Document, UIA.TextPatternRangeEndpoint.Start)
+        if (lo > 0)
+            probe.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, lo)
+        if (probe.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, range, endpoint) != 0)
             throw Error("UIA 端点不在已验证的 UTF-16 字符边界上")
-        return offset
+        return this.UnitToOffset[lo + 1]
     }
 
     ReadSelection() {
