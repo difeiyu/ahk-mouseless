@@ -369,9 +369,11 @@ class NSProviderWin32 {
                     throw Error("设置选区消息失败")
                 result.set_selection := true
                 after := this.ReadSelection()
-                result.verify_selection := this.Kind = "RichEdit"
-                    ? after.start = Min(this.Anchor,this.Cursor) && after.end = Max(this.Anchor,this.Cursor)
-                    : after.start = this.Anchor && after.end = this.Cursor
+                ; EM_GETSEL reports the selected interval, not a reliable
+                ; anchor/active-end pair. Verify geometry here; NativeSelection
+                ; retains logical direction independently.
+                result.verify_selection := after.start = Min(this.Anchor,this.Cursor)
+                    && after.end = Max(this.Anchor,this.Cursor)
                 if !result.verify_selection
                     throw Error("选区回读与原值不一致")
             } catch as err {
@@ -494,14 +496,13 @@ class NSProviderWin32 {
         }
         try {
             actual := this.ReadSelection()
-            if (this.Kind = "RichEdit") {
-                low := Min(anchor,cursor), high := Max(anchor,cursor)
-                if (actual.start != low || actual.end != high) {
-                    this.Error := "RichEdit CHARRANGE 回读结果与目标不一致"
-                    return false
-                }
-            } else if (actual.start != anchor || actual.end != cursor) {
-                this.Error := "EM_GETSEL 回读结果与目标不一致"
+            low := Min(anchor,cursor), high := Max(anchor,cursor)
+            if (actual.start != low || actual.end != high) {
+                protocol := this.Kind = "RichEdit" ? "EM_EXGETSEL/CHARRANGE" : "EM_GETSEL"
+                this.Error := protocol " 回读范围与目标几何不一致；"
+                    . "请求 Anchor/Cursor=[" anchor "," cursor "]，"
+                    . "期望范围=[" low "," high "]，"
+                    . "实际回读=[" actual.start "," actual.end "]"
                 return false
             }
         } catch as err {
