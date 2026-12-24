@@ -139,6 +139,8 @@ class Vim {
     }
 
     static Sel(spec) {
+        ; Vim updates the logical ActiveCursor only. The selected provider is
+        ; responsible for mapping Anchor/ActiveCursor to native selection direction.
         if (!NativeSelection.Move(spec)) {
             err := NativeSelection.Error
             NativeSelection.End()
