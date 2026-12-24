@@ -972,9 +972,9 @@ class NSProviderUIA {
             }
 
             this.Error := "UIA Selection Driver 范围回读不一致；目标 Anchor/ActiveCursor=["
-                anchor "," cursor "]，期望范围=["
-                low "," high "]，实际=["
-                (IsObject(actual) ? actual.start "," actual.end : "unavailable") "]"
+                . anchor . "," . cursor . "]，期望范围=["
+                . low . "," . high . "]，实际=["
+                . (IsObject(actual) ? actual.start . "," . actual.end : "unavailable") . "]"
             return false
         } catch as err {
             this.Error := "UIA Selection Driver 失败：" this.DescribeException(err)
