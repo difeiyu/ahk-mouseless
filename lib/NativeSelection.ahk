@@ -845,10 +845,44 @@ class NSProviderUIA {
                 if (moved != lowUnit)
                     throw Error("UIA Range Start 移动不完整：" moved "/" lowUnit)
             }
+            targetText := range.GetText(-1)
             range.Select()
-            actual := this.ReadSelection()
-            if (actual.start != low || actual.end != high) {
+
+            ; Read the exact native range returned after Select. Compare it
+            ; directly with the requested range before converting to UTF-16
+            ; offsets; this separates UIA selection behavior from map errors.
+            ranges := this.Pattern.GetSelection()
+            if (ranges.Length < 1)
+                throw Error("Select 后 GetSelection 未返回范围")
+            actualRange := ranges[1]
+            startEp := UIA.TextPatternRangeEndpoint.Start
+            endEp := UIA.TextPatternRangeEndpoint.End
+            rawStartCmp := actualRange.CompareEndpoints(startEp, range, startEp)
+            rawEndCmp := actualRange.CompareEndpoints(endEp, range, endEp)
+            actualText := actualRange.GetText(-1)
+
+            try {
+                actual := {start:this.OffsetForEndpoint(actualRange, startEp),
+                    end:this.OffsetForEndpoint(actualRange, endEp)}
+            } catch as mapErr {
+                this.Error := "UIA Select 后范围无法映射；目标偏移=[" low "," high "]"
+                    . "，目标 UIA unit=[" lowUnit "," highUnit "]"
+                    . "，目标文本=[" StrReplace(StrReplace(targetText, "`r", "<CR>"), "`n", "<LF>") "]"
+                    . "，实际原生范围与目标比较：Start=" rawStartCmp "，End=" rawEndCmp
+                    . "，实际文本=[" StrReplace(StrReplace(actualText, "`r", "<CR>"), "`n", "<LF>") "]"
+                    . "；映射错误：" mapErr.Message
+                return false
+            }
+
+            if (actual.start != low || actual.end != high
+                || rawStartCmp != 0 || rawEndCmp != 0) {
                 this.Error := "UIA Select 后回读范围不一致"
+                    . "；目标偏移=[" low "," high "]"
+                    . "，实际偏移=[" actual.start "," actual.end "]"
+                    . "，目标 UIA unit=[" lowUnit "," highUnit "]"
+                    . "，原生端点比较：Start=" rawStartCmp "，End=" rawEndCmp
+                    . "，目标文本=[" StrReplace(StrReplace(targetText, "`r", "<CR>"), "`n", "<LF>") "]"
+                    . "，实际文本=[" StrReplace(StrReplace(actualText, "`r", "<CR>"), "`n", "<LF>") "]"
                 return false
             }
             return true
