@@ -692,10 +692,23 @@ class NSProviderUIA {
                 return false
             }
             if (pieceLen != 1) {
-                this.MapError := "首个非单一 UTF-16 Character：UIA unit=" (unit + 1)
+                ; Diagnose whether the same span is also atomic when approached
+                ; from the opposite direction. Do not split it into fabricated
+                ; UTF-16 boundaries: UIA TextPattern exposes provider-defined
+                ; text-unit boundaries, not arbitrary UTF-16 offsets.
+                reverse := one.Clone()
+                reverse.MoveEndpointByRange(startEp, one, endEp)
+                reverseMoved := reverse.MoveEndpointByUnit(startEp, UIA.TextUnit.Character, -1)
+                reversePiece := reverse.GetText(-1)
+                reverseLen := StrLen(reversePiece)
+                this.MapError := "UIA Character 边界与 UTF-16 单位不一致：UIA unit=" (unit + 1)
                     . "，UTF-16 offset=" offset
-                    . "，长度=" pieceLen
-                    . "，文本=[" StrReplace(StrReplace(piece, "`r", "<CR>"), "`n", "<LF>") "]"
+                    . "，正向移动返回=" moved
+                    . "，正向片段长度=" pieceLen
+                    . "，正向文本=[" StrReplace(StrReplace(piece, "`r", "<CR>"), "`n", "<LF>") "]"
+                    . "；反向移动返回=" reverseMoved
+                    . "，反向片段长度=" reverseLen
+                    . "，反向文本=[" StrReplace(StrReplace(reversePiece, "`r", "<CR>"), "`n", "<LF>") "]"
                 return false
             }
 
