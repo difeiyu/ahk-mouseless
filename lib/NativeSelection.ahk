@@ -25,10 +25,12 @@ class NativeSelection {
     static Begin() {
         NativeSelection.End()
         NativeSelection.Error := ""
-        results := NativeSelection.ProbeAll(false)
+        ; Visual requires a provider that has passed an actual write/read-back
+        ; probe. Read capability alone is not sufficient for a selection driver.
+        results := NativeSelection.ProbeAll(true)
         chosen := 0
         for result in results {
-            if result.runtime_ready {
+            if result.drive_ready {
                 chosen := result.provider
                 break
             }
@@ -539,6 +541,7 @@ class NSProviderUIA {
     OffsetToUnit := 0
     UnitToOffset := []
     MapError := ""
+    HasTextPattern2 := false
 
     Probe(target, allowWrite := false) {
         result := NativeSelection.EmptyResult(this.Name, "UIA TextPattern 不可用或尚未验证")
@@ -555,7 +558,13 @@ class NSProviderUIA {
                 result.detail .= "；元素未暴露 TextPattern"
                 return result
             }
-
+            ; TextPattern ranges expose only ordered boundaries. Visual also needs
+            ; the active caret endpoint, which is supplied by TextPattern2.
+            if !this.Element.IsTextPattern2Available {
+                result.detail .= "；元素未暴露 TextPattern2，无法可靠识别 Anchor/ActiveEnd"
+                return result
+            }
+            this.HasTextPattern2 := true
             this.Pattern := this.Element.TextPattern
             this.Document := this.Pattern.DocumentRange
             text := this.Document.GetText(-1)
@@ -591,24 +600,27 @@ class NSProviderUIA {
                 }
             }
 
-            ; Select/read-back is tested independently of UTF-16 mapping.
-            ; This diagnostic writes the same range already selected, so it
-            ; does not intentionally change the user's selection.
-            if allowWrite && result.read_selection {
+            ; Probe the same logical Anchor/ActiveCursor through the real driver.
+            ; A successful TextRange.Select() geometry check alone cannot prove
+            ; that UIA retained the active end in the requested direction.
+            if allowWrite && result.read_selection && mapReady {
                 try {
-                    selectionRange.Select()
+                    before := this.ReadSelection()
+                    if !this.SetSelection(before.start, before.end)
+                        throw Error(this.Error != "" ? this.Error : "UIA Selection Driver 写入失败")
                     result.set_selection := true
-                    after := this.Pattern.GetSelection()
-                    result.verify_selection := after.Length >= 1
-                        && selectionRange.CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, after[1], UIA.TextPatternRangeEndpoint.Start) = 0
-                        && selectionRange.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, after[1], UIA.TextPatternRangeEndpoint.End) = 0
+                    after := this.ReadSelection()
+                    result.verify_selection := after.start = before.start && after.end = before.end
+                    if !result.verify_selection
+                        throw Error("Anchor/ActiveCursor 回读不一致；请求=[" before.start "," before.end
+                            "]，实际=[" after.start "," after.end "]")
                 } catch as writeError {
-                    result.detail .= "；Select/回读失败：" writeError.Message
+                    result.detail .= "；Selection Driver 探测失败：" writeError.Message
                 }
             }
 
-            result.drive_ready := mapReady && result.runtime_ready
-                && (!allowWrite || (result.set_selection && result.verify_selection))
+            result.drive_ready := allowWrite && mapReady && result.runtime_ready
+                && result.set_selection && result.verify_selection
             if mapReady
                 result.detail .= "；UIA Character/UTF-16 文本映射通过"
             if result.read_selection && !mapReady
@@ -817,12 +829,39 @@ class NSProviderUIA {
         return "[" summary (count > 20 ? ",..." : "") "] total=" count
     }
 
+    ReadCaretOffset() {
+        if !this.HasTextPattern2
+            throw Error("TextPattern2 不可用，无法读取活动光标端点")
+        isActive := false
+        try caretRange := this.Pattern.GetCaretRange(&isActive)
+        catch as err
+            throw Error("TextPattern2.GetCaretRange 失败：" err.Message)
+        if !isActive
+            throw Error("TextPattern2 报告 Caret 不处于活动状态")
+        start := this.OffsetForEndpoint(caretRange, UIA.TextPatternRangeEndpoint.Start)
+        end := this.OffsetForEndpoint(caretRange, UIA.TextPatternRangeEndpoint.End)
+        if (start != end)
+            throw Error("CaretRange 不是折叠范围；Start=" start "，End=" end)
+        return start
+    }
+
     ReadSelection() {
         ranges := this.Pattern.GetSelection()
         if (ranges.Length < 1)
             throw Error("UIA GetSelection 未返回范围")
-        return {start:this.OffsetForEndpoint(ranges[1], UIA.TextPatternRangeEndpoint.Start),
-            end:this.OffsetForEndpoint(ranges[1], UIA.TextPatternRangeEndpoint.End)}
+        range := ranges[1]
+        low := this.OffsetForEndpoint(range, UIA.TextPatternRangeEndpoint.Start)
+        high := this.OffsetForEndpoint(range, UIA.TextPatternRangeEndpoint.End)
+        if (low > high)
+            throw Error("UIA GetSelection 返回了反常的范围边界")
+        ; TextPattern range endpoints are always ordered. Recover direction from
+        ; the actual caret position instead of assuming Start is Anchor.
+        cursor := this.ReadCaretOffset()
+        if (cursor < low || cursor > high)
+            throw Error("CaretRange 不在 GetSelection 范围内；范围=[" low "," high
+                "]，Caret=" cursor)
+        anchor := cursor = low ? high : low
+        return {start:anchor, end:cursor}
     }
 
     SetSelection(anchor, cursor) {
@@ -845,98 +884,62 @@ class NSProviderUIA {
             this.Error := "UIA 焦点元素已变化，拒绝向旧编辑器写入"
             return false
         }
-        if !this.OffsetToUnit.Has(anchor) || !this.OffsetToUnit.Has(cursor) {
-            this.Error := "目标偏移不是已验证的 UIA Character 边界"
+        if !this.HasTextPattern2 || !this.OffsetToUnit.Has(anchor) || !this.OffsetToUnit.Has(cursor) {
+            this.Error := "目标偏移无效，或 TextPattern2 活动光标接口不可用"
             return false
         }
+
         try {
-            range := this.Document.Clone()
-            range.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.Start, this.Document, UIA.TextPatternRangeEndpoint.Start)
-            range.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, this.Document, UIA.TextPatternRangeEndpoint.Start)
-            low := Min(anchor,cursor), high := Max(anchor,cursor)
-            ; Move End first, then Start. Moving Start beyond a collapsed End
-            ; makes UIA advance End with it; moving End afterward would apply
-            ; the lower offset twice and produce the wrong range.
-            highUnit := this.OffsetToUnit[high]
-            if (highUnit > 0) {
-                moved := range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End,
-                    UIA.TextUnit.Character, highUnit)
-                if (moved != highUnit)
-                    throw Error("UIA Range End 移动不完整：" moved "/" highUnit)
-            }
-            lowUnit := this.OffsetToUnit[low]
-            if (lowUnit > 0) {
-                moved := range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.Start,
-                    UIA.TextUnit.Character, lowUnit)
-                if (moved != lowUnit)
-                    throw Error("UIA Range Start 移动不完整：" moved "/" lowUnit)
-            }
-            targetText := range.GetText(-1)
             startEp := UIA.TextPatternRangeEndpoint.Start
             endEp := UIA.TextPatternRangeEndpoint.End
+            anchorUnit := this.OffsetToUnit[anchor]
+            cursorUnit := this.OffsetToUnit[cursor]
 
-            ; Validate the pre-Select range against independently positioned
-            ; document probes. These comparisons use native UIA endpoints.
-            preLow := this.Document.Clone()
-            preLow.MoveEndpointByRange(endEp, this.Document, startEp)
-            if (lowUnit > 0)
-                preLow.MoveEndpointByUnit(endEp, UIA.TextUnit.Character, lowUnit)
-            preHigh := this.Document.Clone()
-            preHigh.MoveEndpointByRange(endEp, this.Document, startEp)
-            if (highUnit > 0)
-                preHigh.MoveEndpointByUnit(endEp, UIA.TextUnit.Character, highUnit)
-            preStartCmp := range.CompareEndpoints(startEp, preLow, endEp)
-            preEndCmp := range.CompareEndpoints(endEp, preHigh, endEp)
-            supported := this.Pattern.SupportedTextSelection
+            ; TextRange.Select() cannot encode direction. First collapse at the
+            ; requested Anchor, then let the focused editor's keyboard selection
+            ; driver extend toward ActiveCursor. This preserves native caret direction.
+            caret := this.Document.Clone()
+            caret.MoveEndpointByRange(startEp, this.Document, startEp)
+            caret.MoveEndpointByRange(endEp, this.Document, startEp)
+            if (anchorUnit > 0) {
+                moved := caret.MoveEndpointByUnit(endEp, UIA.TextUnit.Character, anchorUnit)
+                if (moved != anchorUnit)
+                    throw Error("Anchor 定位不完整：" moved "/" anchorUnit)
+            }
+            caret.MoveEndpointByRange(startEp, caret, endEp)
+            caret.Select()
 
-            range.Select()
-            immediate := this.ReadNativeSelectionDiagnostic(range)
-            delayed50 := "", delayed150 := ""
-            if (immediate.startCmp != 0 || immediate.endCmp != 0) {
-                Sleep(50)
-                delayed50 := this.ReadNativeSelectionDiagnostic(range)
-                if (delayed50.startCmp != 0 || delayed50.endCmp != 0) {
-                    Sleep(100)
-                    delayed150 := this.ReadNativeSelectionDiagnostic(range)
+            positioned := this.ReadCaretOffset()
+            if (positioned != anchor)
+                throw Error("折叠定位后的 Caret 不一致；目标 Anchor=" anchor "，实际=" positioned)
+
+            delta := cursorUnit - anchorUnit
+            if (delta > 0)
+                Send("+{Right " delta "}")
+            else if (delta < 0)
+                Send("+{Left " (-delta) "}")
+
+            ; Chromium may publish the updated TextPattern selection asynchronously.
+            actual := ""
+            Loop 4 {
+                Sleep(15)
+                try actual := this.ReadSelection()
+                catch as readError {
+                    if (A_Index = 4)
+                        throw readError
+                    continue
                 }
+                if (actual.start = anchor && actual.end = cursor)
+                    return true
             }
 
-            lineBreaks := this.DescribeLineBreaks(this.Document.GetText(-1))
-            diag := "SupportedTextSelection=" supported
-                . " (None=0, Single=1, Multiple=2)"
-                . "；目标 UTF-16 偏移=[" low "," high "]"
-                . "，UIA Character unit=[" lowUnit "," highUnit "]"
-                . "；文档换行位置=" lineBreaks
-                . "；Select 前原生端点比较：Start=" preStartCmp "，End=" preEndCmp
-                . "；目标文本=[" StrReplace(StrReplace(targetText, "`r", "<CR>"), "`n", "<LF>") "]"
-                . "；立即回读：Start=" immediate.startCmp "，End=" immediate.endCmp
-                . "，文本=[" StrReplace(StrReplace(immediate.text, "`r", "<CR>"), "`n", "<LF>") "]"
-            if IsObject(delayed50)
-                diag .= "；50ms 回读：Start=" delayed50.startCmp "，End=" delayed50.endCmp
-                    . "，文本=[" StrReplace(StrReplace(delayed50.text, "`r", "<CR>"), "`n", "<LF>") "]"
-            if IsObject(delayed150)
-                diag .= "；150ms 回读：Start=" delayed150.startCmp "，End=" delayed150.endCmp
-                    . "，文本=[" StrReplace(StrReplace(delayed150.text, "`r", "<CR>"), "`n", "<LF>") "]"
-
-            chosen := IsObject(delayed150) ? delayed150 : IsObject(delayed50) ? delayed50 : immediate
-            if (chosen.startCmp != 0 || chosen.endCmp != 0) {
-                this.Error := "UIA Select 后回读范围不一致；" diag
-                return false
-            }
-            try actual := {start:this.OffsetForEndpoint(chosen.range, startEp),
-                end:this.OffsetForEndpoint(chosen.range, endEp)}
-            catch as mapErr {
-                this.Error := "UIA Select 后范围无法映射；" diag "；映射错误：" mapErr.Message
-                return false
-            }
-            if (actual.start != low || actual.end != high) {
-                this.Error := "UIA Select 原生范围相同但偏移映射不一致；目标偏移=["
-                    low "," high "]，实际偏移=[" actual.start "," actual.end "]；" diag
-                return false
-            }
-            return true
+            this.Error := "UIA Selection Driver 回读不一致；目标 Anchor/ActiveCursor=["
+                anchor "," cursor "]，实际=["
+                (IsObject(actual) ? actual.start "," actual.end : "unavailable")
+                "]，Caret=" (IsObject(actual) ? actual.end : "unavailable")
+            return false
         } catch as err {
-            this.Error := "UIA 设置选区失败：" err.Message
+            this.Error := "UIA Selection Driver 失败：" err.Message
             return false
         }
     }
@@ -968,6 +971,7 @@ class NSProviderUIA {
     End() {
         this.Hwnd := 0, this.Pid := 0, this.Element := 0, this.Pattern := 0, this.Document := 0
         this.OffsetToUnit := 0, this.UnitToOffset := [], this.SnapshotLength := 0
+        this.HasTextPattern2 := false
     }
 }
 
