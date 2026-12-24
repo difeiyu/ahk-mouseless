@@ -16,11 +16,16 @@ The AutoHotkey facade loads this path automatically. You can also set
 
 ## Current providers
 
-- **Win32 Edit** and **Win32 RichEdit**: read the selection with `EM_GETSEL`
-  using its full 32-bit `DWORD*` outputs. `EM_GETSEL` is below `WM_USER`, so
-  `SendMessage` performs the system cross-process parameter marshalling.
+- **Win32 Edit** and **Win32 RichEdit**: read the selection with
+  `EM_GETSEL(0, 0)` and decode its packed return value. This avoids passing
+  caller-process output pointers to another process. The packed form is limited
+  to offsets up to 65,535; larger offsets are rejected explicitly.
 - Both providers use the control's native Shift+navigation behavior for
   movement, and ordinary Left/Right for collapsing to the verified active end.
+  Each injected chord is submitted as one ordered `SendInput` batch, not as
+  separate key-down and key-up calls. Before a move, the core captures the
+  current native range; if verification fails after starting from a collapsed
+  caret, it attempts to restore that caret with `EM_SETSEL`.
 - **Keyboard.Native**: fallback only when the focused HWND owns a verifiable
   native caret. It cannot independently read arbitrary text or recover the
   direction of a pre-existing selection.
