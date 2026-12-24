@@ -77,7 +77,6 @@ class Hint {
             Mouse.Leave()
 
         Modes.Enter("hint")
-        ModeBar.Show("hint")
         Hint.Typed := ""
         Hint.Labels := []
         Hint.Grid := 0
@@ -135,6 +134,12 @@ class Hint {
         if !items.Length
             return false
 
+        ; Vision providers segment the captured bitmap, so anything that is not the
+        ; target window (a leftover overlay, the taskbar, a fallback screen copy) can
+        ; leak in as a candidate. Keep only points that fall inside the window.
+        if Config.Bool("Hint", "ClipToWindow", 1)
+            items := Hint.ClipToWindow(items, hwnd)
+
         Hint.Labels := Hint.Normalize(items)
         if !Hint.Labels.Length
             return false
@@ -155,13 +160,35 @@ class Hint {
         }
     }
 
+    static ClipToWindow(items, hwnd) {
+        try WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+        catch
+            return items
+        if (ww <= 0 || wh <= 0)
+            return items
+        out := []
+        for item in items {
+            if (item.x >= wx - 2 && item.x <= wx + ww + 2
+                && item.y >= wy - 2 && item.y <= wy + wh + 2)
+                out.Push(item)
+        }
+        if (out.Length < items.Length)
+            Util.Log("Hint 剪裁：窗口外候选 " (items.Length - out.Length) " 个已丢弃")
+        return out
+    }
+
     ; Deduplicate identical centers, sort top-to-bottom / left-to-right, then cap.
     ; Sorting here makes tags independent of UIA tree order or Rust traversal order.
     static Normalize(items) {
         seen := Map()
         out := []
+        ; Thin slivers are frame edges, not targets: a 3x18 strip is never something
+        ; the user wants to click, and it doubles the pill count on dense UIs.
+        minSide := Max(1, Config.Num("Hint", "MinSide", 8))
         for item in items {
             if (!IsNumber(item.x) || !IsNumber(item.y))
+                continue
+            if (item.HasOwnProp("w") && item.HasOwnProp("h") && Min(item.w, item.h) < minSide)
                 continue
             key := item.x "," item.y
             if seen.Has(key)
@@ -298,7 +325,7 @@ class Hint {
             Hint.Jump(match[1].x, match[1].y, match[1].el)
             return
         }
-        Hint.Draw(match)
+        Hint.Filter(Hint.Typed)
     }
 
     ; ---------- Jump ----------
@@ -312,11 +339,13 @@ class Hint {
     ; ---------- Single top-level overlay ----------
     ; A single transparent, non-activating top-level GUI contains the visible pills.
     ; This avoids one top-level window per target while retaining normal AHK controls.
-    static Draw(subset := 0) {
+    ; Built once per session: filtering only toggles control visibility, so the first
+    ; keystroke no longer destroys and re-creates the whole overlay.
+    static Draw() {
         Hint.ClearControls()
         Hint.Gen++
         gen := Hint.Gen
-        list := subset ? subset : Hint.Labels
+        list := Hint.Labels
         if !list.Length
             return
 
@@ -332,7 +361,7 @@ class Hint {
         height := Max(1, maxY - minY + padY * 2)
 
         if !Hint.Overlay {
-            Hint.Overlay := Gui("-Caption +AlwaysOnTop +ToolWindow", "Hint Overlay")
+            Hint.Overlay := Gui("-Caption +AlwaysOnTop +ToolWindow -DPIScale", "Hint Overlay")
             Hint.Overlay.MarginX := 0
             Hint.Overlay.MarginY := 0
             Hint.Overlay.BackColor := "FF00FF"
@@ -345,14 +374,26 @@ class Hint {
         for item in list {
             if (gen != Hint.Gen)
                 return
-            x := item.x - left - 24
-            y := item.y - top - 14
+            x := item.x - left - 19
+            y := item.y - top - 10
             ctl := Hint.Overlay.Add("Text"
-                , "x" x " y" y " w48 h28 Center 0x200 Background252932 cFFBE78"
+                , "x" x " y" y " w38 h20 Center 0x200 Background252932 cFFBE78"
                 , item.tag)
             ctl.SetFont("s9 bold", "Segoe UI")
-            try WinSetRegion("0-0 W48 H28 R14-14", "ahk_id " ctl.Hwnd)
+            try WinSetRegion("0-0 W38 H20 R10-10", "ahk_id " ctl.Hwnd)
+            item.ctl := ctl
             Hint.Controls.Push(ctl)
+        }
+    }
+
+    ; Prefix narrowing keeps the already-rendered pills and only hides the ones
+    ; that dropped out, matching the visual model of narrowing a hint set.
+    static Filter(prefix) {
+        n := StrLen(prefix)
+        for item in Hint.Labels {
+            if !item.HasProp("ctl")
+                continue
+            try item.ctl.Visible := (SubStr(item.tag, 1, n) = prefix)
         }
     }
 
@@ -364,7 +405,6 @@ class Hint {
 
     static Cleanup() {
         Hint.Clear()
-        ModeBar.Hide()
         Hint.Typed := ""
         Hint.Labels := []
         Hint.Grid := 0

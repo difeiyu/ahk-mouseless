@@ -38,7 +38,7 @@ class HintProviders {
                 w := br.r - br.l, h := br.b - br.t
                 if (w < 4 || h < 4)
                     continue
-                out.Push({x: br.l + w // 2, y: br.t + h // 2, el: el})
+                out.Push({x: br.l + w // 2, y: br.t + h // 2, w: w, h: h, el: el})
             } catch {
                 ; A stale or inaccessible element must not abort the full enumeration.
             }
@@ -62,7 +62,7 @@ class HintProviders {
         result := Segment.Detect(mode, "window", hwnd, 0, scale)
         out := []
         for target in result["targets"]
-            out.Push({x: target["center_x"], y: target["center_y"], el: 0})
+            out.Push({x: target["center_x"], y: target["center_y"], w: target["width"], h: target["height"], el: 0})
         return out
     }
 }

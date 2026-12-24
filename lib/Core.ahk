@@ -1267,7 +1267,7 @@ class Modules {
 }
 
 class App {
-    static Version := "1.8.5"
+    static Version := "1.8.6"
     static DryRun := false
     static SettingsRequested := false
     static ModuleReport := 0
@@ -1550,11 +1550,21 @@ Modules.Register(@CLS@)
 ; ============================================================
 class ModeBar {
     static Gui := 0
+    static Glow := 0
+    static Panel := 0
     static Dot := 0
     static Label := 0
     static State := ""
-    static W := 156
-    static H := 34
+    static W := 200
+    static H := 44
+    static Radius := 22
+    static Alpha := 236
+    static Animate := true
+    static X := 0
+    static FromY := 0
+    static ToY := 0
+    static Dir := 0
+    static Ticks := 0
     static Colors := Map(
         "normal", "35C759",
         "visual", "AF52DE",
@@ -1566,31 +1576,51 @@ class ModeBar {
         "hint", "HINT"
     )
 
+    ; 一次建窗，之后只改颜色/文字/位置；动画只移动 + 改透明度，不重建控件。
+    static Build() {
+        if ModeBar.Gui
+            return
+        ModeBar.Gui := Gui("-Caption +AlwaysOnTop +ToolWindow -DPIScale", "ModeBar")
+        g := ModeBar.Gui
+        g.MarginX := 0
+        g.MarginY := 0
+        g.BackColor := "35C759"                 ; 与整块面板同色，避免出现接缝
+        ; 整个模式条只由一块面板绘制：颜色、文字都在同一个控件里，
+        ; 换状态时不会出现旧色残留（多控件叠色会露边）。
+        ModeBar.Label := g.Add("Text", "x0 y0 w" ModeBar.W " h" ModeBar.H " Center 0x200 cFFFFFF Background35C759", "")
+        ModeBar.Label.SetFont("s11 bold", "Segoe UI")
+        ; 深色光晕：微扩一圈的底层窗，让模式条在浅色/花背景上也能分离出来
+        ModeBar.Glow := Gui("-Caption +AlwaysOnTop +ToolWindow -DPIScale", "ModeBarGlow")
+        ModeBar.Glow.BackColor := "000000"
+        try WinSetRegion("0-0 W" (ModeBar.W + 8) " H" (ModeBar.H + 8) " R" (ModeBar.Radius + 4) "-" (ModeBar.Radius + 4), ModeBar.Glow.Hwnd)
+        for hwnd in [ModeBar.Gui.Hwnd, ModeBar.Glow.Hwnd] {
+            WinSetExStyle("+0x08000000", hwnd) ; WS_EX_NOACTIVATE
+            WinSetExStyle("+0x00000020", hwnd) ; WS_EX_TRANSPARENT
+        }
+        try WinSetRegion("0-0 W" ModeBar.W " H" ModeBar.H " R" ModeBar.Radius "-" ModeBar.Radius, ModeBar.Gui.Hwnd)
+    }
+
     static Show(state, color := "") {
         c := ModeBar.Colors.Has(state) ? ModeBar.Colors[state] : color
-        if (c = "")
+        if (c = "") {
+            if (ModeBar.Dir = -1)
+                return 1
             return ModeBar.Hide()
+        }
 
         ModeBar.State := state
         if App.DryRun
             return 1
 
-        if !ModeBar.Gui {
-            ModeBar.Gui := Gui("-Caption +AlwaysOnTop +ToolWindow", "ModeBar")
-            ModeBar.Gui.MarginX := 0
-            ModeBar.Gui.MarginY := 0
-            ModeBar.Gui.BackColor := "24272D"
-            ModeBar.Dot := ModeBar.Gui.Add("Text", "x12 y0 w18 h34 Center 0x200", "⚫")
-            ModeBar.Label := ModeBar.Gui.Add("Text", "x34 y0 w110 h34 Center 0x200 cF5F6F8", "")
-            ModeBar.Dot.SetFont("s9 bold", "Segoe UI Symbol")
-            ModeBar.Label.SetFont("s9 bold", "Segoe UI")
-            WinSetExStyle("+0x08000000", ModeBar.Gui.Hwnd) ; WS_EX_NOACTIVATE
-            WinSetExStyle("+0x00000020", ModeBar.Gui.Hwnd) ; WS_EX_TRANSPARENT
-            WinSetRegion("0-0 W" ModeBar.W " H" ModeBar.H " R17-17", ModeBar.Gui.Hwnd)
-        }
-
-        ModeBar.Dot.SetFont("s9 bold c" c, "Segoe UI Symbol")
+        ModeBar.Build()
+        ModeBar.Gui.BackColor := c
+        ModeBar.Label.Opt("Background" c)
         ModeBar.Label.Text := ModeBar.Captions.Has(state) ? ModeBar.Captions[state] : StrUpper(state)
+        ; 换色后整窗重绘，避免圆角两端残留上一次的状态色
+        try {
+            DllCall("InvalidateRect", "Ptr", ModeBar.Gui.Hwnd, "Ptr", 0, "Int", 1)
+            DllCall("UpdateWindow", "Ptr", ModeBar.Gui.Hwnd)
+        }
 
         x := (A_ScreenWidth - ModeBar.W) // 2
         y := 12
@@ -1600,16 +1630,88 @@ class ModeBar {
             x := left + ((right - left) - ModeBar.W) // 2
             y := top + 12
         }
+        ModeBar.X := x
+        ModeBar.ToY := y
 
-        ModeBar.Gui.Show("NA x" x " y" y " w" ModeBar.W " h" ModeBar.H)
-        try WinSetTransparent(246, ModeBar.Gui.Hwnd)
+        ; 已可见时只做“状态切换脉冲”，避免每次都整条重入场
+        if (ModeBar.Dir = 0 && DllCall("IsWindowVisible", "Ptr", ModeBar.Gui.Hwnd)) {
+            ModeBar.Dir := 1
+            ModeBar.FromY := y - 2
+            ModeBar.Ticks := -2
+            SetTimer(ObjBindMethod(ModeBar, "Tick"), 16)
+            return 1
+        }
+
+        ModeBar.FromY := y - (ModeBar.Animate ? 10 : 0)
+        ModeBar.Dir := 1
+        ModeBar.Ticks := 0
+        ModeBar.Glow.Show("NA x" (x - 4) " y" (ModeBar.FromY - 3) " w" (ModeBar.W + 8) " h" (ModeBar.H + 8))
+        ModeBar.Gui.Show("NA x" x " y" ModeBar.FromY " w" ModeBar.W " h" ModeBar.H)
+        try WinSetTransparent(90, ModeBar.Glow.Hwnd)
+        if !ModeBar.Animate {
+            ModeBar.Gui.Move(x, y)
+            ModeBar.Glow.Move(x - 4, y - 3)
+            try WinSetTransparent(ModeBar.Alpha, ModeBar.Gui.Hwnd)
+            ModeBar.Dir := 0
+            return 1
+        }
+        try WinSetTransparent(70, ModeBar.Gui.Hwnd)
+        SetTimer(ObjBindMethod(ModeBar, "Tick"), 16)
         return 1
+    }
+
+    ; 7 帧滑入 + 淡入；隐藏时 4 帧淡出。定时器每次结束时自关。
+    static Tick() {
+        ModeBar.Ticks++
+        if (ModeBar.Dir = 1) {
+            a := Min(1.0, Max(0.0, ModeBar.Ticks / 6))
+            e := 1 - (1 - a) * (1 - a)
+            y := ModeBar.FromY + Round((ModeBar.ToY - ModeBar.FromY) * e)
+            try ModeBar.Gui.Move(ModeBar.X, y)
+            try ModeBar.Glow.Move(ModeBar.X - 4, y - 3)
+            try WinSetTransparent(Round(70 + (ModeBar.Alpha - 70) * e), ModeBar.Gui.Hwnd)
+            if (a >= 1) {
+                SetTimer(ObjBindMethod(ModeBar, "Tick"), 0)
+                ModeBar.Dir := 0
+                try WinSetTransparent(ModeBar.Alpha, ModeBar.Gui.Hwnd)
+            }
+            return
+        }
+        if (ModeBar.Dir = -1) {
+            a := Min(1.0, ModeBar.Ticks / 4)
+            try WinSetTransparent(Round(ModeBar.Alpha * (1 - a)), ModeBar.Gui.Hwnd)
+            if (a >= 1) {
+                SetTimer(ObjBindMethod(ModeBar, "Tick"), 0)
+                ModeBar.Dir := 0
+                try ModeBar.Gui.Hide()
+                try ModeBar.Glow.Hide()
+            }
+        }
     }
 
     static Hide(*) {
         ModeBar.State := ""
-        if ModeBar.Gui
+        if !ModeBar.Gui
+            return 1
+        if App.DryRun {
+            ModeBar.Dir := 0
+            return 1
+        }
+        if !DllCall("IsWindowVisible", "Ptr", ModeBar.Gui.Hwnd) {
+            ModeBar.Dir := 0
+            return 1
+        }
+        if (ModeBar.Dir = -1)
+            return 1
+        if !ModeBar.Animate {
+            ModeBar.Dir := 0
             try ModeBar.Gui.Hide()
+            try ModeBar.Glow.Hide()
+            return 1
+        }
+        ModeBar.Dir := -1
+        ModeBar.Ticks := 0
+        SetTimer(ObjBindMethod(ModeBar, "Tick"), 16)
         return 1
     }
 }

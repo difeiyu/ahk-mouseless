@@ -23,6 +23,7 @@ SetTitleMatchMode 2
 #Include JSON.ahk
 #Include lib\Segment.ahk
 #Include lib\HintProviders.ahk
+#Include lib\NativeSelection.ahk
 
 #Include modules\Text.ahk
 #Include modules\Nav.ahk
