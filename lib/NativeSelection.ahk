@@ -332,14 +332,18 @@ class NSProviderWin32 {
             return result
         }
         cls := target.class_name
-        if (cls = "Edit")
+        if (cls = "Edit") {
             this.Kind := "Edit"
-        else if NSProviderWin32.IsRichEditClass(cls)
+            this.Name := "Win32.Edit"
+        } else if NSProviderWin32.IsRichEditClass(cls) {
             this.Kind := "RichEdit"
-        else {
+            this.Name := "Win32.RichEdit"
+        } else {
             result.detail := "焦点类名不属于 Win32 Edit/RichEdit：" cls
             return result
         }
+        ; Report the concrete protocol, not the combined dispatcher label.
+        result.name := this.Name
         result.detected := true
         this.Hwnd := target.hwnd
         this.Pid := target.pid
