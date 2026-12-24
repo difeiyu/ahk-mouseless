@@ -543,6 +543,7 @@ class NSProviderUIA {
     SnapshotLength := 0
     OffsetToUnit := 0
     UnitToOffset := []
+    MapError := ""
 
     Probe(target, allowWrite := false) {
         result := NativeSelection.EmptyResult(this.Name, "UIA TextPattern 不可用或尚未验证")
@@ -570,6 +571,7 @@ class NSProviderUIA {
             this.Pid := target.pid
             if !this.BuildCoordinateMap(text) {
                 result.detail .= "；UIA Character 单位无法与 AHK UTF-16 快照建立无损映射"
+                    . (this.MapError != "" ? "；" this.MapError : "")
                 return result
             }
             ; Validate that the live selection endpoints also land on mapped UTF-16 boundaries.
@@ -620,35 +622,80 @@ class NSProviderUIA {
         this.UnitToOffset := [0]
         this.OffsetToUnit[0] := 0
         this.SnapshotLength := StrLen(text)
-        ; A per-Character COM walk is bounded to avoid a long UI freeze on huge documents.
-        if (this.SnapshotLength > 20000)
+        this.MapError := ""
+
+        ; The shared Visual engine uses UTF-16 offsets. Walk the UIA document
+        ; with a COLLAPSED range and record the UTF-16 boundary after each
+        ; UIA Character. Never let the walking range escape DocumentRange.
+        if (this.SnapshotLength > 20000) {
+            this.MapError := "文档超过 20000 个 UTF-16 单位的探测上限"
             return false
+        }
+
         cursor := this.Document.Clone()
-        cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, this.Document, UIA.TextPatternRangeEndpoint.Start)
+        cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.Start,
+            this.Document, UIA.TextPatternRangeEndpoint.Start)
+        cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End,
+            this.Document, UIA.TextPatternRangeEndpoint.Start)
+
         offset := 0, unit := 0, rebuilt := ""
-        ; One Character range at a time. This is a one-time Begin/probe cost, not per-key work.
         while true {
             one := cursor.Clone()
-            moved := one.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, 1)
+            moved := one.MoveEndpointByUnit(
+                UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, 1)
             if !moved
                 break
+
+            ; A provider must not consume text outside its own DocumentRange.
+            if (one.CompareEndpoints(UIA.TextPatternRangeEndpoint.End,
+                this.Document, UIA.TextPatternRangeEndpoint.End) > 0) {
+                this.MapError := "UIA Character 移动越过 DocumentRange 末端"
+                return false
+            }
+
             piece := one.GetText(-1)
             pieceLen := StrLen(piece)
-            ; The shared Visual cursor advances in UTF-16 code units. A UIA
-            ; Character spanning multiple code units (surrogate/grapheme) cannot
-            ; be represented safely by the current movement engine.
-            if (pieceLen != 1)
+            if (pieceLen <= 0) {
+                this.MapError := "UIA Character 移动成功但 GetText 返回空文本，unit=" (unit + 1)
                 return false
+            }
+
+            ; The current Vim cursor model advances one UTF-16 code unit at a
+            ; time. A UIA Character spanning multiple UTF-16 units cannot yet
+            ; be represented by that model; report the exact first boundary.
+            if (pieceLen != 1) {
+                this.MapError := "首个非单一 UTF-16 Character：UIA unit=" (unit + 1)
+                    . "，UTF-16 offset=" offset
+                    . "，长度=" pieceLen
+                    . "，文本=[" StrReplace(StrReplace(piece, "`r", "<CR>"), "`n", "<LF>") "]"
+                return false
+            }
+
             rebuilt .= piece
             offset += pieceLen
             unit += 1
             this.OffsetToUnit[offset] := unit
             this.UnitToOffset.Push(offset)
-            cursor.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, 1)
-            if (unit > 1000000)
+
+            ; Critical: collapse BOTH endpoints at the just-visited end.
+            ; Otherwise each GetText() returns the growing document prefix.
+            cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.Start,
+                one, UIA.TextPatternRangeEndpoint.End)
+            cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End,
+                one, UIA.TextPatternRangeEndpoint.End)
+
+            if (unit > 1000000) {
+                this.MapError := "UIA Character 数量超过安全上限"
                 return false
+            }
         }
-        return rebuilt = text && offset = this.SnapshotLength
+
+        if (rebuilt != text || offset != this.SnapshotLength) {
+            this.MapError := "逐 Character 重建文本与 DocumentRange.GetText 不一致；"
+                . "rebuild UTF-16=" offset "，snapshot UTF-16=" this.SnapshotLength
+            return false
+        }
+        return true
     }
 
     OffsetForEndpoint(range, endpoint) {
