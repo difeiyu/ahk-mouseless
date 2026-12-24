@@ -560,13 +560,10 @@ class NSProviderUIA {
                 result.detail .= "；元素未暴露 TextPattern"
                 return result
             }
-            ; TextPattern ranges expose only ordered boundaries. Visual also needs
-            ; the active caret endpoint, which is supplied by TextPattern2.
-            if !this.Element.IsTextPattern2Available {
-                result.detail .= "；元素未暴露 TextPattern2，无法可靠识别 Anchor/ActiveEnd"
-                return result
-            }
-            this.HasTextPattern2 := true
+            ; TextPattern2 is optional. Chromium/ProseMirror often exposes
+            ; TextPattern but not TextPattern2; direction is tracked by this
+            ; provider's Selection Driver instead of inferred from ordered ranges.
+            this.HasTextPattern2 := false
             this.Pattern := this.Element.TextPattern
             this.Document := this.Pattern.DocumentRange
             text := this.Document.GetText(-1)
@@ -608,13 +605,17 @@ class NSProviderUIA {
             if allowWrite && result.read_selection && mapReady {
                 try {
                     before := this.ReadSelection()
+                    ; TextPattern cannot tell which endpoint is active. Only a
+                    ; collapsed insertion point has an unambiguous initial anchor.
+                    if (before.start != before.end)
+                        throw Error("当前已有非折叠选区；TextPattern 无法恢复原生 Anchor/ActiveEnd")
                     if !this.SetSelection(before.start, before.end)
                         throw Error(this.Error != "" ? this.Error : "UIA Selection Driver 写入失败")
                     result.set_selection := true
                     after := this.ReadSelection()
                     result.verify_selection := after.start = before.start && after.end = before.end
                     if !result.verify_selection
-                        throw Error("Anchor/ActiveCursor 回读不一致；请求=[" before.start "," before.end
+                        throw Error("折叠 Caret 回读不一致；请求=[" before.start "," before.end
                             "]，实际=[" after.start "," after.end "]")
                 } catch as writeError {
                     result.detail .= "；Selection Driver 探测失败：" writeError.Message
@@ -831,22 +832,6 @@ class NSProviderUIA {
         return "[" summary (count > 20 ? ",..." : "") "] total=" count
     }
 
-    ReadCaretOffset() {
-        if !this.HasTextPattern2
-            throw Error("TextPattern2 不可用，无法读取活动光标端点")
-        isActive := false
-        try caretRange := this.Pattern.GetCaretRange(&isActive)
-        catch as err
-            throw Error("TextPattern2.GetCaretRange 失败：" err.Message)
-        if !isActive
-            throw Error("TextPattern2 报告 Caret 不处于活动状态")
-        start := this.OffsetForEndpoint(caretRange, UIA.TextPatternRangeEndpoint.Start)
-        end := this.OffsetForEndpoint(caretRange, UIA.TextPatternRangeEndpoint.End)
-        if (start != end)
-            throw Error("CaretRange 不是折叠范围；Start=" start "，End=" end)
-        return start
-    }
-
     ReadSelection() {
         ranges := this.Pattern.GetSelection()
         if (ranges.Length < 1)
@@ -856,14 +841,9 @@ class NSProviderUIA {
         high := this.OffsetForEndpoint(range, UIA.TextPatternRangeEndpoint.End)
         if (low > high)
             throw Error("UIA GetSelection 返回了反常的范围边界")
-        ; TextPattern range endpoints are always ordered. Recover direction from
-        ; the actual caret position instead of assuming Start is Anchor.
-        cursor := this.ReadCaretOffset()
-        if (cursor < low || cursor > high)
-            throw Error("CaretRange 不在 GetSelection 范围内；范围=[" low "," high
-                "]，Caret=" cursor)
-        anchor := cursor = low ? high : low
-        return {start:anchor, end:cursor}
+        ; TextPattern exposes geometry only. Direction is deliberately not
+        ; fabricated here; the Selection Driver owns Anchor/ActiveCursor state.
+        return {start:low, end:high}
     }
 
     SetSelection(anchor, cursor) {
@@ -886,8 +866,8 @@ class NSProviderUIA {
             this.Error := "UIA 焦点元素已变化，拒绝向旧编辑器写入"
             return false
         }
-        if !this.HasTextPattern2 || !this.OffsetToUnit.Has(anchor) || !this.OffsetToUnit.Has(cursor) {
-            this.Error := "目标偏移无效，或 TextPattern2 活动光标接口不可用"
+        if !this.OffsetToUnit.Has(anchor) || !this.OffsetToUnit.Has(cursor) {
+            this.Error := "目标偏移不在已验证的 UIA Character 边界上"
             return false
         }
 
@@ -897,23 +877,25 @@ class NSProviderUIA {
             canContinue := false
             fromUnit := anchorUnit
 
-            ; Keep the native anchor stable across ordinary hjkl movement.
-            ; Reusing the existing active caret avoids rebuilding the entire
-            ; selection from Anchor on every key press.
+            ; TextPattern has no active-end information. Continue from the
+            ; last cursor position issued by this driver, and validate only
+            ; the ordered selection geometry before trusting that state.
             if (this.DriverAnchor = anchor && this.DriverCursor >= 0
                 && this.OffsetToUnit.Has(this.DriverCursor)) {
                 try current := this.ReadSelection()
                 catch
                     current := ""
-                if (IsObject(current) && current.start = anchor && current.end = this.DriverCursor) {
+                if (IsObject(current)
+                    && current.start = Min(anchor, this.DriverCursor)
+                    && current.end = Max(anchor, this.DriverCursor)) {
                     canContinue := true
                     fromUnit := this.OffsetToUnit[this.DriverCursor]
                 }
             }
 
             if !canContinue {
-                ; TextRange.Select() cannot encode direction. Collapse at Anchor,
-                ; then use the focused editor's keyboard driver to extend selection.
+                ; Select a collapsed TextRange at Anchor. A collapsed range has
+                ; no direction ambiguity, so GetSelection can verify its position.
                 startEp := UIA.TextPatternRangeEndpoint.Start
                 endEp := UIA.TextPatternRangeEndpoint.End
                 caret := this.Document.Clone()
@@ -927,9 +909,18 @@ class NSProviderUIA {
                 caret.MoveEndpointByRange(startEp, caret, endEp)
                 caret.Select()
 
-                positioned := this.ReadCaretOffset()
-                if (positioned != anchor)
-                    throw Error("折叠定位后的 Caret 不一致；目标 Anchor=" anchor "，实际=" positioned)
+                positioned := ""
+                Loop 4 {
+                    Sleep(15)
+                    try positioned := this.ReadSelection()
+                    catch
+                        continue
+                    if (positioned.start = anchor && positioned.end = anchor)
+                        break
+                }
+                if (!IsObject(positioned) || positioned.start != anchor || positioned.end != anchor)
+                    throw Error("折叠 Range.Select 后 Caret 位置无法验证；目标 Anchor=" anchor
+                        "，实际=[" (IsObject(positioned) ? positioned.start "," positioned.end : "unavailable") "]")
                 fromUnit := anchorUnit
             }
 
@@ -939,7 +930,8 @@ class NSProviderUIA {
             else if (delta < 0)
                 Send("+{Left " (-delta) "}")
 
-            ; Chromium may publish the updated TextPattern selection asynchronously.
+            ; Range geometry verifies the selected span. The direction is
+            ; retained from the keyboard command and stored as driver state.
             actual := ""
             Loop 4 {
                 Sleep(15)
@@ -949,17 +941,17 @@ class NSProviderUIA {
                         throw readError
                     continue
                 }
-                if (actual.start = anchor && actual.end = cursor) {
+                if (actual.start = Min(anchor, cursor) && actual.end = Max(anchor, cursor)) {
                     this.DriverAnchor := anchor
                     this.DriverCursor := cursor
                     return true
                 }
             }
 
-            this.Error := "UIA Selection Driver 回读不一致；目标 Anchor/ActiveCursor=["
-                anchor "," cursor "]，实际=["
-                (IsObject(actual) ? actual.start "," actual.end : "unavailable")
-                "]，Caret=" (IsObject(actual) ? actual.end : "unavailable")
+            this.Error := "UIA Selection Driver 范围回读不一致；目标 Anchor/ActiveCursor=["
+                anchor "," cursor "]，期望范围=["
+                Min(anchor,cursor) "," Max(anchor,cursor) "]，实际=["
+                (IsObject(actual) ? actual.start "," actual.end : "unavailable") "]"
             return false
         } catch as err {
             this.Error := "UIA Selection Driver 失败：" err.Message
