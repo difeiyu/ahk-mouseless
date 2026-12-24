@@ -547,6 +547,8 @@ class NSProviderUIA {
 
     Probe(target, allowWrite := false) {
         result := NativeSelection.EmptyResult(this.Name, "UIA TextPattern 不可用或尚未验证")
+        mapReady := false
+        selectionRange := 0
         try {
             this.Element := UIA.GetFocusedElement()
             result.detected := true
@@ -558,45 +560,70 @@ class NSProviderUIA {
                 result.detail .= "；元素未暴露 TextPattern"
                 return result
             }
+
             this.Pattern := this.Element.TextPattern
             this.Document := this.Pattern.DocumentRange
             text := this.Document.GetText(-1)
             result.read_text := IsSet(text)
-            ranges := this.Pattern.GetSelection()
-            if (ranges.Length < 1) {
-                result.detail .= "；GetSelection 未返回插入点/选区"
-                return result
-            }
             this.Hwnd := target.hwnd
             this.Pid := target.pid
-            if !this.BuildCoordinateMap(text) {
-                result.detail .= "；UIA Character 单位无法与 AHK UTF-16 快照建立无损映射"
-                    . (this.MapError != "" ? "；" this.MapError : "")
-                return result
+
+            ; Selection retrieval is an independent capability. Do not make
+            ; it depend on successful coordinate mapping.
+            try {
+                ranges := this.Pattern.GetSelection()
+                if (ranges.Length >= 1) {
+                    selectionRange := ranges[1]
+                    result.read_selection := true
+                } else {
+                    result.detail .= "；GetSelection 未返回插入点/选区"
+                }
+            } catch as selectionError {
+                result.detail .= "；GetSelection 失败：" selectionError.Message
             }
-            ; Validate that the live selection endpoints also land on mapped UTF-16 boundaries.
-            this.ReadSelection()
-            result.read_selection := true
-            result.runtime_ready := result.read_text && result.read_selection
-            if allowWrite {
-                ; The diagnostic selects the current normalized range and verifies it.
-                ; Runtime does not depend on direction preservation by UIA.
-                ranges[1].Select()
-                result.set_selection := true
-                after := this.Pattern.GetSelection()
-                result.verify_selection := after.Length >= 1
-                    && ranges[1].CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, after[1], UIA.TextPatternRangeEndpoint.Start) = 0
-                    && ranges[1].CompareEndpoints(UIA.TextPatternRangeEndpoint.End, after[1], UIA.TextPatternRangeEndpoint.End) = 0
+
+            mapReady := this.BuildCoordinateMap(text)
+            if !mapReady
+                result.detail .= "；坐标映射失败：" (this.MapError != "" ? this.MapError : "未知原因")
+
+            if result.read_selection && mapReady {
+                try {
+                    this.ReadSelection()
+                    result.runtime_ready := result.read_text && result.read_selection
+                } catch as offsetError {
+                    result.read_selection := false
+                    result.detail .= "；选区端点无法映射：" offsetError.Message
+                }
             }
-            result.drive_ready := allowWrite && result.runtime_ready
-                && result.set_selection && result.verify_selection
-            result.detail .= result.drive_ready
-                ? "；UTF-16/Character 坐标映射及 Select 回读通过，选区方向由 UIA 规范化"
-                : result.runtime_ready && !allowWrite
-                    ? "；UTF-16/Character 坐标映射通过，运行时资格成立；显式 Select 验证仅在诊断模式执行"
-                    : "；UIA 选区写入回读验证失败"
+
+            ; Select/read-back is tested independently of UTF-16 mapping.
+            ; This diagnostic writes the same range already selected, so it
+            ; does not intentionally change the user's selection.
+            if allowWrite && result.read_selection {
+                try {
+                    selectionRange.Select()
+                    result.set_selection := true
+                    after := this.Pattern.GetSelection()
+                    result.verify_selection := after.Length >= 1
+                        && selectionRange.CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, after[1], UIA.TextPatternRangeEndpoint.Start) = 0
+                        && selectionRange.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, after[1], UIA.TextPatternRangeEndpoint.End) = 0
+                } catch as writeError {
+                    result.detail .= "；Select/回读失败：" writeError.Message
+                }
+            }
+
+            result.drive_ready := mapReady && result.runtime_ready
+                && (!allowWrite || (result.set_selection && result.verify_selection))
+            if mapReady
+                result.detail .= "；UIA Character/UTF-16 文本映射通过"
+            if result.read_selection && !mapReady
+                result.detail .= "；UIA 原生选区读取通过，但坐标转换尚不可用"
+            if result.drive_ready
+                result.detail .= "；UIA Provider 满足当前探测条件"
+            else
+                result.detail .= "；当前不具备 Visual 驱动资格"
         } catch as err {
-            result.detail := "UIA 探测失败：" err.Message
+            result.detail .= "；UIA 探测失败：" err.Message
             result.drive_ready := false
         }
         return result
@@ -624,45 +651,46 @@ class NSProviderUIA {
         this.SnapshotLength := StrLen(text)
         this.MapError := ""
 
-        ; The shared Visual engine uses UTF-16 offsets. Walk the UIA document
-        ; with a COLLAPSED range and record the UTF-16 boundary after each
-        ; UIA Character. Never let the walking range escape DocumentRange.
         if (this.SnapshotLength > 20000) {
             this.MapError := "文档超过 20000 个 UTF-16 单位的探测上限"
             return false
         }
 
+        startEp := UIA.TextPatternRangeEndpoint.Start
+        endEp := UIA.TextPatternRangeEndpoint.End
         cursor := this.Document.Clone()
-        cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.Start,
-            this.Document, UIA.TextPatternRangeEndpoint.Start)
-        cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End,
-            this.Document, UIA.TextPatternRangeEndpoint.Start)
+        cursor.MoveEndpointByRange(startEp, this.Document, startEp)
+        cursor.MoveEndpointByRange(endEp, this.Document, startEp)
 
         offset := 0, unit := 0, rebuilt := ""
+        docEnd := this.Document.Clone()
         while true {
-            one := cursor.Clone()
-            moved := one.MoveEndpointByUnit(
-                UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, 1)
-            if !moved
+            ; Stop BEFORE requesting another Character at the document end.
+            atEnd := cursor.CompareEndpoints(endEp, this.Document, endEp)
+            if (atEnd >= 0)
                 break
 
-            ; A provider must not consume text outside its own DocumentRange.
-            if (one.CompareEndpoints(UIA.TextPatternRangeEndpoint.End,
-                this.Document, UIA.TextPatternRangeEndpoint.End) > 0) {
-                this.MapError := "UIA Character 移动越过 DocumentRange 末端"
+            one := cursor.Clone()
+            moved := one.MoveEndpointByUnit(endEp, UIA.TextUnit.Character, 1)
+            if !moved {
+                this.MapError := "尚未到达 DocumentRange.End，但 Character 移动返回 0；unit=" unit
                 return false
+            }
+
+            afterEnd := one.CompareEndpoints(endEp, this.Document, endEp)
+            if (afterEnd > 0) {
+                ; Chromium providers may normalize the final movement beyond
+                ; the exposed document range. Clamp the candidate to Document.End
+                ; and validate the actual final segment instead of reading outside.
+                one.MoveEndpointByRange(endEp, this.Document, endEp)
             }
 
             piece := one.GetText(-1)
             pieceLen := StrLen(piece)
             if (pieceLen <= 0) {
-                this.MapError := "UIA Character 移动成功但 GetText 返回空文本，unit=" (unit + 1)
+                this.MapError := "Character 移动后得到空文本；unit=" (unit + 1)
                 return false
             }
-
-            ; The current Vim cursor model advances one UTF-16 code unit at a
-            ; time. A UIA Character spanning multiple UTF-16 units cannot yet
-            ; be represented by that model; report the exact first boundary.
             if (pieceLen != 1) {
                 this.MapError := "首个非单一 UTF-16 Character：UIA unit=" (unit + 1)
                     . "，UTF-16 offset=" offset
@@ -677,13 +705,12 @@ class NSProviderUIA {
             this.OffsetToUnit[offset] := unit
             this.UnitToOffset.Push(offset)
 
-            ; Critical: collapse BOTH endpoints at the just-visited end.
-            ; Otherwise each GetText() returns the growing document prefix.
-            cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.Start,
-                one, UIA.TextPatternRangeEndpoint.End)
-            cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End,
-                one, UIA.TextPatternRangeEndpoint.End)
+            ; Collapse both endpoints at the clamped/accepted end.
+            cursor.MoveEndpointByRange(startEp, one, endEp)
+            cursor.MoveEndpointByRange(endEp, one, endEp)
 
+            if (afterEnd > 0)
+                break
             if (unit > 1000000) {
                 this.MapError := "UIA Character 数量超过安全上限"
                 return false
