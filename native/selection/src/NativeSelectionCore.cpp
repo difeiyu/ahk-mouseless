@@ -201,6 +201,65 @@ bool sendKey(int virtualKey, bool shift, bool control = false) {
     }
     return true;
 }
+bool inferSelectionDirection(LONG first, LONG second) {
+    const LONG low = (std::min)(first, second);
+    const LONG high = (std::max)(first, second);
+    if (low == high) { g.anchor = g.active = low; return true; }
+
+    auto restoreAndVerify = [&](int reverseKey) -> bool {
+        if (!sendKey(reverseKey, true)) return false;
+        LONG restoredStart = 0, restoredEnd = 0;
+        if (!readSelection(restoredStart, restoredEnd) ||
+            (std::min)(restoredStart, restoredEnd) != low ||
+            (std::max)(restoredStart, restoredEnd) != high) {
+            g_error = L"方向探测后无法恢复原始选区范围";
+            return false;
+        }
+        return true;
+    };
+
+    // EM_GETSEL / CHARRANGE expose the range, not its active-end direction.
+    // Probe one native Shift+Arrow step, infer whether the range contracts or
+    // expands, then immediately reverse that step and verify restoration.
+    if (!sendKey(VK_LEFT, true)) return false;
+    LONG probeStart = 0, probeEnd = 0;
+    if (!readSelection(probeStart, probeEnd)) return false;
+    LONG probeLow = (std::min)(probeStart, probeEnd);
+    LONG probeHigh = (std::max)(probeStart, probeEnd);
+    if (probeLow != low || probeHigh != high) {
+        const bool contracted = probeLow == low && probeHigh < high;
+        const bool expanded = probeLow < low && probeHigh == high;
+        if (!restoreAndVerify(VK_RIGHT)) return false;
+        if (!contracted && !expanded) {
+            g_error = L"Shift+Left 方向探测产生了非单步选区变化";
+            return false;
+        }
+        g.anchor = contracted ? low : high;
+        g.active = contracted ? high : low;
+        return true;
+    }
+
+    // Shift+Left was clamped at a boundary; try the opposite direction.
+    if (!sendKey(VK_RIGHT, true)) return false;
+    if (!readSelection(probeStart, probeEnd)) return false;
+    probeLow = (std::min)(probeStart, probeEnd);
+    probeHigh = (std::max)(probeStart, probeEnd);
+    if (probeLow == low && probeHigh == high) {
+        g_error = L"现有选区方向无法通过原生键盘探测确定；拒绝猜测 Anchor/Active";
+        return false;
+    }
+    const bool contracted = probeLow > low && probeHigh == high;
+    const bool expanded = probeLow == low && probeHigh > high;
+    if (!restoreAndVerify(VK_LEFT)) return false;
+    if (!contracted && !expanded) {
+        g_error = L"Shift+Right 方向探测产生了非单步选区变化";
+        return false;
+    }
+    g.anchor = contracted ? high : low;
+    g.active = contracted ? low : high;
+    return true;
+}
+
 bool refreshActiveFromNativeSelection() {
     LONG start = 0, end = 0;
     if (!readSelection(start, end)) return false;
@@ -261,13 +320,11 @@ int __stdcall NS_Begin(wchar_t* provider, int providerCapacity, wchar_t* error, 
         if (cls == L"Edit") {
             g.provider = Provider::Edit; g.hwnd = hwnd; g.foreground = foreground; g.pid = pid;
             LONG start = 0, end = 0;
-            if (!readSelection(start, end)) goto fail;
-            g.anchor = start; g.active = end;
+            if (!readSelection(start, end) || !inferSelectionDirection(start, end)) goto fail;
         } else if (isRichEdit(cls)) {
             g.provider = Provider::RichEdit; g.hwnd = hwnd; g.foreground = foreground; g.pid = pid;
             LONG start = 0, end = 0;
-            if (!readSelection(start, end)) goto fail;
-            g.anchor = start; g.active = end;
+            if (!readSelection(start, end) || !inferSelectionDirection(start, end)) goto fail;
         } else if (!beginKeyboard(hwnd, foreground, pid)) {
             goto fail;
         }

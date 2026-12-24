@@ -16,13 +16,21 @@ The AutoHotkey facade loads this path automatically. You can also set
 
 ## Current providers
 
-- **Win32 Edit**: uses `EM_GETSEL` (a system message below `WM_USER`,
-  so SendMessage performs system message marshalling) and `EM_SETSEL`.
+- **Win32 Edit**: reads selection with `EM_GETSEL` and writes collapsed
+  positions with `EM_SETSEL`. `EM_GETSEL` uses DWORD pointer outputs and is
+  a system message below `WM_USER`, so SendMessage handles its cross-process
+  parameter marshalling.
 - **Win32 RichEdit**: uses remote process memory for `CHARRANGE` passed to
-  `EM_EXGETSEL` / `EM_EXSETSEL` (these messages are above `WM_USER`).
+  `EM_EXGETSEL` / `EM_EXSETSEL`, which are above `WM_USER`.
 - **Keyboard.Native**: fallback only when the focused HWND owns a verifiable
   native caret. It cannot independently read arbitrary text or recover the
   direction of a pre-existing selection.
+
+For Edit and RichEdit, the API range does not itself identify the active end.
+At Visual startup, the core probes direction with a temporary native
+Shift+Arrow step, infers contraction versus expansion, reverses the step,
+and verifies that the original range was restored. If direction cannot be
+determined or restored, startup fails instead of guessing.
 
 All providers use the target control's native Shift+navigation behavior for
 movement. This delegates grapheme/line/word navigation to the application
