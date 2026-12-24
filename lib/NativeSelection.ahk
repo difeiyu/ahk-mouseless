@@ -791,6 +791,19 @@ class NSProviderUIA {
         return this.UnitToOffset[lo + 1]
     }
 
+    ReadNativeSelectionDiagnostic(targetRange) {
+        ranges := this.Pattern.GetSelection()
+        if (ranges.Length < 1)
+            throw Error("UIA GetSelection 未返回范围")
+        actual := ranges[1]
+        startEp := UIA.TextPatternRangeEndpoint.Start
+        endEp := UIA.TextPatternRangeEndpoint.End
+        return {range:actual,
+            startCmp:actual.CompareEndpoints(startEp, targetRange, startEp),
+            endCmp:actual.CompareEndpoints(endEp, targetRange, endEp),
+            text:actual.GetText(-1)}
+    }
+
     ReadSelection() {
         ranges := this.Pattern.GetSelection()
         if (ranges.Length < 1)
@@ -846,43 +859,62 @@ class NSProviderUIA {
                     throw Error("UIA Range Start 移动不完整：" moved "/" lowUnit)
             }
             targetText := range.GetText(-1)
-            range.Select()
-
-            ; Read the exact native range returned after Select. Compare it
-            ; directly with the requested range before converting to UTF-16
-            ; offsets; this separates UIA selection behavior from map errors.
-            ranges := this.Pattern.GetSelection()
-            if (ranges.Length < 1)
-                throw Error("Select 后 GetSelection 未返回范围")
-            actualRange := ranges[1]
             startEp := UIA.TextPatternRangeEndpoint.Start
             endEp := UIA.TextPatternRangeEndpoint.End
-            rawStartCmp := actualRange.CompareEndpoints(startEp, range, startEp)
-            rawEndCmp := actualRange.CompareEndpoints(endEp, range, endEp)
-            actualText := actualRange.GetText(-1)
 
-            try {
-                actual := {start:this.OffsetForEndpoint(actualRange, startEp),
-                    end:this.OffsetForEndpoint(actualRange, endEp)}
-            } catch as mapErr {
-                this.Error := "UIA Select 后范围无法映射；目标偏移=[" low "," high "]"
-                    . "，目标 UIA unit=[" lowUnit "," highUnit "]"
-                    . "，目标文本=[" StrReplace(StrReplace(targetText, "`r", "<CR>"), "`n", "<LF>") "]"
-                    . "，实际原生范围与目标比较：Start=" rawStartCmp "，End=" rawEndCmp
-                    . "，实际文本=[" StrReplace(StrReplace(actualText, "`r", "<CR>"), "`n", "<LF>") "]"
-                    . "；映射错误：" mapErr.Message
-                return false
+            ; Validate the pre-Select range against independently positioned
+            ; document probes. These comparisons use native UIA endpoints.
+            preLow := this.Document.Clone()
+            preLow.MoveEndpointByRange(endEp, this.Document, startEp)
+            if (lowUnit > 0)
+                preLow.MoveEndpointByUnit(endEp, UIA.TextUnit.Character, lowUnit)
+            preHigh := this.Document.Clone()
+            preHigh.MoveEndpointByRange(endEp, this.Document, startEp)
+            if (highUnit > 0)
+                preHigh.MoveEndpointByUnit(endEp, UIA.TextUnit.Character, highUnit)
+            preStartCmp := range.CompareEndpoints(startEp, preLow, endEp)
+            preEndCmp := range.CompareEndpoints(endEp, preHigh, endEp)
+            supported := this.Pattern.SupportedTextSelection
+
+            range.Select()
+            immediate := this.ReadNativeSelectionDiagnostic(range)
+            delayed50 := "", delayed150 := ""
+            if (immediate.startCmp != 0 || immediate.endCmp != 0) {
+                Sleep(50)
+                delayed50 := this.ReadNativeSelectionDiagnostic(range)
+                if (delayed50.startCmp != 0 || delayed50.endCmp != 0) {
+                    Sleep(100)
+                    delayed150 := this.ReadNativeSelectionDiagnostic(range)
+                }
             }
 
-            if (actual.start != low || actual.end != high
-                || rawStartCmp != 0 || rawEndCmp != 0) {
-                this.Error := "UIA Select 后回读范围不一致"
-                    . "；目标偏移=[" low "," high "]"
-                    . "，实际偏移=[" actual.start "," actual.end "]"
-                    . "，目标 UIA unit=[" lowUnit "," highUnit "]"
-                    . "，原生端点比较：Start=" rawStartCmp "，End=" rawEndCmp
-                    . "，目标文本=[" StrReplace(StrReplace(targetText, "`r", "<CR>"), "`n", "<LF>") "]"
-                    . "，实际文本=[" StrReplace(StrReplace(actualText, "`r", "<CR>"), "`n", "<LF>") "]"
+            diag := "SupportedTextSelection=" supported
+                . " (None=0, Single=1, Multiple=2)"
+                . "；Select 前原生端点比较：Start=" preStartCmp "，End=" preEndCmp
+                . "；目标文本=[" StrReplace(StrReplace(targetText, "`r", "<CR>"), "`n", "<LF>") "]"
+                . "；立即回读：Start=" immediate.startCmp "，End=" immediate.endCmp
+                . "，文本=[" StrReplace(StrReplace(immediate.text, "`r", "<CR>"), "`n", "<LF>") "]"
+            if IsObject(delayed50)
+                diag .= "；50ms 回读：Start=" delayed50.startCmp "，End=" delayed50.endCmp
+                    . "，文本=[" StrReplace(StrReplace(delayed50.text, "`r", "<CR>"), "`n", "<LF>") "]"
+            if IsObject(delayed150)
+                diag .= "；150ms 回读：Start=" delayed150.startCmp "，End=" delayed150.endCmp
+                    . "，文本=[" StrReplace(StrReplace(delayed150.text, "`r", "<CR>"), "`n", "<LF>") "]"
+
+            chosen := IsObject(delayed150) ? delayed150 : IsObject(delayed50) ? delayed50 : immediate
+            if (chosen.startCmp != 0 || chosen.endCmp != 0) {
+                this.Error := "UIA Select 后回读范围不一致；" diag
+                return false
+            }
+            try actual := {start:this.OffsetForEndpoint(chosen.range, startEp),
+                end:this.OffsetForEndpoint(chosen.range, endEp)}
+            catch as mapErr {
+                this.Error := "UIA Select 后范围无法映射；" diag "；映射错误：" mapErr.Message
+                return false
+            }
+            if (actual.start != low || actual.end != high) {
+                this.Error := "UIA Select 原生范围相同但偏移映射不一致；目标偏移=["
+                    low "," high "]，实际偏移=[" actual.start "," actual.end "]；" diag
                 return false
             }
             return true
