@@ -492,7 +492,7 @@ class NSProviderWin32 {
         }
         try {
             actual := this.ReadSelection()
-            low := Min(anchor,cursor), high := Max(anchor,cursor)
+            low := low, high := high
             if (actual.start != low || actual.end != high) {
                 protocol := this.Kind = "RichEdit" ? "EM_EXGETSEL/CHARRANGE" : "EM_GETSEL"
                 this.Error := protocol " 回读范围与目标几何不一致；"
@@ -893,6 +893,10 @@ class NSProviderUIA {
         try {
             anchorUnit := this.OffsetToUnit[anchor]
             cursorUnit := this.OffsetToUnit[cursor]
+            ; Compute ordered geometry without calling Min/Max. In AHK v2,
+            ; a same-named variable can shadow a built-in function.
+            low := anchor < cursor ? anchor : cursor
+            high := anchor > cursor ? anchor : cursor
             canContinue := false
             fromUnit := anchorUnit
 
@@ -905,8 +909,8 @@ class NSProviderUIA {
                 catch
                     current := ""
                 if (IsObject(current)
-                    && current.start = Min(anchor, this.DriverCursor)
-                    && current.end = Max(anchor, this.DriverCursor)) {
+                    && current.start = (anchor < this.DriverCursor ? anchor : this.DriverCursor)
+                    && current.end = (anchor > this.DriverCursor ? anchor : this.DriverCursor)) {
                     canContinue := true
                     fromUnit := this.OffsetToUnit[this.DriverCursor]
                 }
@@ -960,7 +964,7 @@ class NSProviderUIA {
                         throw readError
                     continue
                 }
-                if (actual.start = Min(anchor, cursor) && actual.end = Max(anchor, cursor)) {
+                if (actual.start = low && actual.end = high) {
                     this.DriverAnchor := anchor
                     this.DriverCursor := cursor
                     return true
@@ -969,7 +973,7 @@ class NSProviderUIA {
 
             this.Error := "UIA Selection Driver 范围回读不一致；目标 Anchor/ActiveCursor=["
                 anchor "," cursor "]，期望范围=["
-                Min(anchor,cursor) "," Max(anchor,cursor) "]，实际=["
+                low "," high "]，实际=["
                 (IsObject(actual) ? actual.start "," actual.end : "unavailable") "]"
             return false
         } catch as err {
