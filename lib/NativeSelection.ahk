@@ -422,9 +422,9 @@ class NSProviderWin32 {
             if !NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_EXGETSEL, 0, pair.remote)
                 throw Error("EM_EXGETSEL 调用失败")
             if !DllCall("ReadProcessMemory", "ptr",pair.process, "ptr",pair.remote,
-                "ptr",pair.local.Ptr, "uptr",8, "uptr*", &read:=0, "int") || read != 8
+                "ptr",pair.buffer.Ptr, "uptr",8, "uptr*", &read:=0, "int") || read != 8
                 throw Error("读取 RichEdit CHARRANGE 失败")
-            return {start:NumGet(pair.local,0,"int"), end:NumGet(pair.local,4,"int")}
+            return {start:NumGet(pair.buffer,0,"int"), end:NumGet(pair.buffer,4,"int")}
         } finally this.FreeRemote(pair)
     }
 
@@ -433,10 +433,10 @@ class NSProviderWin32 {
             return NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_SETSEL, anchor, cursor)
         pair := this.RemoteStruct(8)
         try {
-            NumPut("int", Min(anchor,cursor), pair.local, 0)
-            NumPut("int", Max(anchor,cursor), pair.local, 4)
+            NumPut("int", Min(anchor,cursor), pair.buffer, 0)
+            NumPut("int", Max(anchor,cursor), pair.buffer, 4)
             if !DllCall("WriteProcessMemory", "ptr",pair.process, "ptr",pair.remote,
-                "ptr",pair.local.Ptr, "uptr",8, "uptr*", &written:=0, "int") || written != 8
+                "ptr",pair.buffer.Ptr, "uptr",8, "uptr*", &written:=0, "int") || written != 8
                 return false
             return NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_EXSETSEL, 0, pair.remote)
         } finally this.FreeRemote(pair)
@@ -621,7 +621,10 @@ class NSProviderUIA {
                 break
             piece := one.GetText(-1)
             pieceLen := StrLen(piece)
-            if (pieceLen < 1)
+            ; The shared Visual cursor advances in UTF-16 code units. A UIA
+            ; Character spanning multiple code units (surrogate/grapheme) cannot
+            ; be represented safely by the current movement engine.
+            if (pieceLen != 1)
                 return false
             rebuilt .= piece
             offset += pieceLen
