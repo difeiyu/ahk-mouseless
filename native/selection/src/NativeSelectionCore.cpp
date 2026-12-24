@@ -101,6 +101,12 @@ bool sendKey(int virtualKey, bool shift, bool control = false) {
         g_error = L"SendInput 按键注入不完整；已尝试释放修饰键（检查 UIPI/完整性级别）";
         return false;
     }
+    // SendInput only queues the keyboard stream; it does not wait for the
+    // target UI thread to dispatch WM_KEYDOWN/WM_KEYUP. The caller often
+    // follows with a synchronous EM_GETSEL (a sent message), which can be
+    // serviced before queued keyboard input. Yield briefly so the target
+    // control can process the native navigation before any read-back.
+    Sleep(8);
     return true;
 }
 bool inferSelectionDirection(LONG first, LONG second) {
@@ -165,7 +171,19 @@ bool inferSelectionDirection(LONG first, LONG second) {
 bool refreshActiveFromNativeSelection() {
     LONG start = 0, end = 0;
     if (!readSelection(start, end)) return false;
-    if (start == end) { g.active = g.anchor; g.hasSelection = false; return true; }
+    if (start == end) {
+        // Shift navigation may collapse only when the active end reaches the
+        // anchor (or when movement is clamped at that same caret boundary).
+        // A collapsed range elsewhere means the control state diverged; do
+        // not silently rewrite Active and conceal the mismatch.
+        if (start != g.anchor) {
+            g_error = L"Shift 导航后选区意外折叠到 Anchor 之外；拒绝重置活动端";
+            return false;
+        }
+        g.active = start;
+        g.hasSelection = false;
+        return true;
+    }
     if (start == g.anchor) { g.active = end; g.hasSelection = true; return true; }
     if (end == g.anchor) { g.active = start; g.hasSelection = true; return true; }
     g_error = L"选区端点不再包含本次 Visual 的 Anchor；检测到外部选区修改";
@@ -273,7 +291,9 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     if (command != 9 && !sendKey(vk, true, control)) {
         put(error, capacity, g_error); return 0;
     }
-    g.lastVirtualKey = command == 9 ? VK_RIGHT : vk;
+    // Word-end is Ctrl+Shift+Right followed by Shift+Left; the final
+    // active end is therefore on the left side for subsequent collapse.
+    g.lastVirtualKey = command == 9 ? VK_LEFT : vk;
     if (g.provider == Provider::Keyboard) g.keyboardMoved = true;
     if (g.provider != Provider::Keyboard && !refreshActiveFromNativeSelection()) {
         put(error, capacity, g_error); return 0;
