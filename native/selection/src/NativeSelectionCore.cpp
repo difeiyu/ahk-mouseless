@@ -56,17 +56,23 @@ bool readSelection(LONG& start, LONG& end) {
         g_error = L"Keyboard Provider 不提供可读取的选区坐标";
         return false;
     }
-    // EM_GETSEL is below WM_USER and accepts DWORD* outputs for both Edit
-    // and RichEdit. SendMessage performs the system cross-process marshalling.
-    DWORD nativeStart = 0, nativeEnd = 0;
-    if (!send(g.hwnd, kEmGetSel,
-              reinterpret_cast<WPARAM>(&nativeStart),
-              reinterpret_cast<LPARAM>(&nativeEnd))) {
+    // Do not pass caller-process pointers through EM_GETSEL to another
+    // process. The fact that EM_GETSEL is a system message does not make
+    // arbitrary output pointers safe across process boundaries (or bitness).
+    // The documented packed return value is sufficient for offsets <= 65535
+    // and requires no pointer marshalling at all.
+    LRESULT packed = 0;
+    if (!send(g.hwnd, kEmGetSel, 0, 0, &packed)) {
         g_error = L"EM_GETSEL 超时或目标窗口无响应";
         return false;
     }
-    start = static_cast<LONG>(nativeStart);
-    end = static_cast<LONG>(nativeEnd);
+    const DWORD value = static_cast<DWORD>(packed);
+    if (value == 0xFFFFFFFFu) {
+        g_error = L"EM_GETSEL 返回 -1：选区偏移超过 65535；需要专用远程缓冲区读取";
+        return false;
+    }
+    start = static_cast<LONG>(LOWORD(value));
+    end = static_cast<LONG>(HIWORD(value));
     return true;
 }
 bool sameFocus() {
