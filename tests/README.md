@@ -8,23 +8,26 @@
 4. Press Ctrl+Alt+F12.
 5. The report is shown and copied to the clipboard.
 
-## Tests
+## What the current probe actually checks
 
-- Focus HWND, process, class name and foreground title.
-- Win32 Edit: `WM_GETTEXT`, `EM_GETSEL`, `EM_SETSEL` and read-back verification.
-- RichEdit: `WM_GETTEXT`, `EM_EXGETSEL`, `EM_EXSETSEL` and remote-process `CHARRANGE` marshaling/read-back verification.
-- UIA TextPattern: `DocumentRange` text read, `GetSelection`, UIA Character-to-UTF-16 coordinate mapping, `Select` and read-back verification.
-- IA2 and BrowserBridge are reported as not connected, not as unsupported by the target application.
+The current probe reports:
+- Whether `NativeSelectionCore.dll` can be loaded.
+- Foreground HWND, focused HWND, process name/PID and focused window class.
+- It does **not** execute `NS_Begin`, inject navigation keys, or validate the
+  resulting selection. A DLL-loaded PASS is not a Visual compatibility PASS.
 
-The diagnostic write checks re-apply the current selection and verify it. UIA may normalize selection direction, so the active endpoint may not be preserved exactly.
+The older UIA / IA2 / remote-buffer test matrix described in previous revisions
+is not implemented by this probe and must not be treated as current evidence.
 
 ## Runtime eligibility
 
-- Win32 Edit and RichEdit use their respective native selection protocols.
-- UIA is eligible only when its complete text can be mapped one-to-one from UIA Character units to the shared UTF-16 movement model. Documents longer than 20,000 UTF-16 units, supplementary-plane characters, multi-unit grapheme clusters, or text normalization mismatches are rejected conservatively.
-- The runtime performs non-invasive capability checks at Visual startup. The explicit diagnostic mode performs the same-selection write/read-back test.
-- UIA focused-element identity is rechecked before writes, copy and cut.
-- Snapshot invalidation currently checks text length; same-length external text replacement is not detected.
+- Win32 Edit and RichEdit are selected by focused HWND class name.
+- Other controls use the Keyboard Provider only when Windows reports a native
+  caret owned by the focused HWND. The provider cannot read or validate the
+  selection range, and cannot infer the direction of a pre-existing selection.
+- Browser/DOM Selection and Native Messaging are not implemented.
+- The Win32 packed `EM_GETSEL` return path supports offsets through 65,535.
+  Larger offsets are rejected instead of being truncated.
 
 ## Required manual validation
 
