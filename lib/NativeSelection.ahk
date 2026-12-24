@@ -439,17 +439,11 @@ class NSProviderWin32 {
     }
 
     SetRawSelection(anchor, cursor) {
-        if (this.Kind = "Edit")
-            return NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_SETSEL, anchor, cursor)
-        pair := this.RemoteStruct(8)
-        try {
-            NumPut("int", Min(anchor,cursor), pair.buffer, 0)
-            NumPut("int", Max(anchor,cursor), pair.buffer, 4)
-            if !DllCall("WriteProcessMemory", "ptr",pair.process, "ptr",pair.remote,
-                "ptr",pair.buffer.Ptr, "uptr",8, "uptr*", &written:=0, "int") || written != 8
-                return false
-            return NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_EXSETSEL, 0, pair.remote)
-        } finally this.FreeRemote(pair)
+        ; EM_SETSEL explicitly supports start > end. The first position is
+        ; the anchor and the second is the active end, including RichEdit.
+        ; Keep EM_EXGETSEL for 32-bit range readback; it verifies geometry,
+        ; while the logical direction remains in NativeSelection.Anchor/Cursor.
+        return NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_SETSEL, anchor, cursor)
     }
 
     RemoteStruct(size) {
