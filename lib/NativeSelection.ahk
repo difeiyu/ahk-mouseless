@@ -800,28 +800,21 @@ class NSProviderUIA {
     }
 
     DescribeLineBreaks(text) {
-        positions := [], i := 1
+        summary := "", count := 0, i := 1
         while (i <= StrLen(text)) {
             ch := SubStr(text, i, 1)
             if (ch = "`r" || ch = "`n") {
-                positions.Push(i - 1 ":" (ch = "`r" ? "CR" : "LF"))
-                if (positions.Length >= 20) {
-                    positions.Push("...")
-                    break
-                }
+                count += 1
+                if (count <= 20)
+                    summary .= (summary = "" ? "" : ",") (i - 1) ":" (ch = "`r" ? "CR" : "LF")
                 if (ch = "`r" && SubStr(text, i + 1, 1) = "`n")
                     i += 1
             }
             i += 1
         }
-        return positions.Length ? "[" . Join(positions, ",") . "]" : "(none)"
-    }
-
-    static Join(items, separator := ",") {
-        out := ""
-        for i, item in items
-            out .= (i > 1 ? separator : "") item
-        return out
+        if !count
+            return "(none)"
+        return "[" summary (count > 20 ? ",..." : "") "] total=" count
     }
 
     ReadSelection() {
