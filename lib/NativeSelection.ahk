@@ -452,7 +452,7 @@ class NSProviderWin32 {
             DllCall("CloseHandle", "ptr",process)
             throw Error("VirtualAllocEx 失败，无法分配远程 CHARRANGE")
         }
-        return {process:process, remote:remote, local:Buffer(size,0), size:size}
+        return {process:process, remote:remote, buffer:Buffer(size,0), size:size}
     }
 
     FreeRemote(pair) {
