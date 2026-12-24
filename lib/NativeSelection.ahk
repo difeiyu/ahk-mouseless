@@ -22,7 +22,7 @@ class NativeSelection {
     static Begin() {
         NativeSelection.End()
         NativeSelection.Error := ""
-        results := NativeSelection.ProbeAll()
+        results := NativeSelection.ProbeAll(false)
         chosen := 0
         for result in results {
             if result.drive_ready {
@@ -60,12 +60,12 @@ class NativeSelection {
         return true
     }
 
-    static ProbeAll() {
+    static ProbeAll(allowWrite := false) {
         target := NSFocus.Capture()
         providers := [NSProviderWin32(), NSProviderUIA(), NSProviderIA2(), NSProviderBrowser()]
         results := []
         for provider in providers {
-            try result := provider.Probe(target)
+            try result := provider.Probe(target, allowWrite)
             catch as err
                 result := NativeSelection.EmptyResult(provider.Name, "探测异常：" err.Message)
             result.provider := provider
@@ -94,7 +94,7 @@ class NativeSelection {
     }
 
     static ProbeReport() {
-        results := NativeSelection.ProbeAll()
+        results := NativeSelection.ProbeAll(true)
         target := NSFocus.Capture()
         nl := Chr(13) Chr(10)
         report := "NativeSelection Compatibility Probe" nl
@@ -323,7 +323,7 @@ class NSProviderWin32 {
         }
     }
 
-    Probe(target) {
+    Probe(target, allowWrite := false) {
         result := NativeSelection.EmptyResult(this.Name, "")
         if !target.hwnd {
             result.detail := "没有可用的焦点 HWND"
@@ -346,14 +346,18 @@ class NSProviderWin32 {
             result.detail := "读取失败：" err.Message
             return result
         }
-        try {
-            if !this.SetRawSelection(this.Anchor, this.Cursor)
-                throw Error("EM_SETSEL 调用失败")
-            result.set_selection := true
-            after := this.ReadSelection()
-            result.verify_selection := after.start = this.Anchor && after.end = this.Cursor
-        } catch as err {
-            result.detail := "设置/回读验证失败：" err.Message
+        if allowWrite {
+            try {
+                if !this.SetRawSelection(this.Anchor, this.Cursor)
+                    throw Error("EM_SETSEL 调用失败")
+                result.set_selection := true
+                after := this.ReadSelection()
+                result.verify_selection := after.start = this.Anchor && after.end = this.Cursor
+            } catch as err {
+                result.detail := "设置/回读验证失败：" err.Message
+            }
+        } else {
+            result.detail := "读接口通过；写入验证在显式诊断模式下执行"
         }
         result.drive_ready := result.detected && result.read_text && result.read_selection
             && result.set_selection && result.verify_selection
@@ -457,7 +461,7 @@ class NSProviderWin32 {
 class NSProviderUIA {
     Name := "UIA.TextPattern"
 
-    Probe(target) {
+    Probe(target, allowWrite := false) {
         result := NativeSelection.EmptyResult(this.Name, "UIA TextPattern 不可用或尚未验证")
         try {
             element := UIA.GetFocusedElement()
@@ -481,21 +485,28 @@ class NSProviderUIA {
             }
             selected := ranges[1]
             result.read_selection := true
-            selected.Select()
-            result.set_selection := true
-            afterRanges := pattern.GetSelection()
-            if (afterRanges.Length >= 1) {
-                after := afterRanges[1]
-                startEqual := selected.CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, after, UIA.TextPatternRangeEndpoint.Start) = 0
-                endEqual := selected.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, after, UIA.TextPatternRangeEndpoint.End) = 0
-                result.verify_selection := startEqual && endEqual
+            if allowWrite {
+                ; Explicit diagnostic only. UIA Select may normalize selection
+                ; direction/active-end even when the range boundaries are equal.
+                selected.Select()
+                result.set_selection := true
+                afterRanges := pattern.GetSelection()
+                if (afterRanges.Length >= 1) {
+                    after := afterRanges[1]
+                    startEqual := selected.CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, after, UIA.TextPatternRangeEndpoint.Start) = 0
+                    endEqual := selected.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, after, UIA.TextPatternRangeEndpoint.End) = 0
+                    result.verify_selection := startEqual && endEqual
+                }
+                result.detail .= result.verify_selection
+                    ? "；显式写入及回读通过（UIA Select 可能规范化选区方向）"
+                    : "；设置后回读不一致"
+            } else {
+                result.detail .= "；写入验证跳过（非侵入式探测）"
             }
             ; Do not drive Vim until UIA Character units are mapped and tested
             ; against the shared AHK snapshot coordinate model.
             result.drive_ready := false
-            result.detail .= result.verify_selection
-                ? "；读写回读通过；字符单位与 UTF-16 偏移映射未验证，暂不驱动 Visual"
-                : "；设置后回读不一致，不能驱动 Visual"
+            result.detail .= "；字符单位与 UTF-16 偏移映射未验证，暂不驱动 Visual"
         } catch as err {
             result.detail := "UIA 探测失败：" err.Message
         }
