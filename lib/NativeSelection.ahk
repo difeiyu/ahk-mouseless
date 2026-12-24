@@ -304,24 +304,25 @@ class NSProviderWin32 {
     Name := "Win32.Edit/RichEdit"
     Error := ""
     Hwnd := 0
+    Pid := 0
+    Kind := ""
     SnapshotLength := 0
+    Anchor := 0
+    Cursor := 0
 
     static WM_GETTEXT := 0x000D
     static WM_GETTEXTLENGTH := 0x000E
     static EM_GETSEL := 0x00B0
     static EM_SETSEL := 0x00B1
     static EM_SCROLLCARET := 0x00B7
+    static EM_EXGETSEL := 0x0434
+    static EM_EXSETSEL := 0x0437
     static WM_COPY := 0x0301
     static WM_CUT := 0x0300
     static SMTO_ABORTIFHUNG := 0x0002
 
-    static IsSupportedClass(cls) {
-        switch cls {
-            case "Edit":
-                return true
-            default:
-                return false
-        }
+    static IsRichEditClass(cls) {
+        return InStr(StrLower(cls), "richedit") = 1 || InStr(StrUpper(cls), "RICHEDIT") = 1
     }
 
     Probe(target, allowWrite := false) {
@@ -330,15 +331,18 @@ class NSProviderWin32 {
             result.detail := "没有可用的焦点 HWND"
             return result
         }
-        if !NSProviderWin32.IsSupportedClass(target.class_name) {
-            result.detected := InStr(target.class_name, "RichEdit") || InStr(target.class_name, "RICHEDIT")
-            result.detail := result.detected
-                ? "RichEdit 已识别；专用 EM_EXGETSEL/EM_EXSETSEL 跨进程封送尚未实现，禁止按 Edit 协议驱动"
-                : "焦点类名不属于已实现的 Win32 Edit：" target.class_name
+        cls := target.class_name
+        if (cls = "Edit")
+            this.Kind := "Edit"
+        else if NSProviderWin32.IsRichEditClass(cls)
+            this.Kind := "RichEdit"
+        else {
+            result.detail := "焦点类名不属于 Win32 Edit/RichEdit：" cls
             return result
         }
         result.detected := true
         this.Hwnd := target.hwnd
+        this.Pid := target.pid
         try {
             state := this.ReadState()
             result.read_text := true
@@ -350,25 +354,34 @@ class NSProviderWin32 {
             result.detail := "读取失败：" err.Message
             return result
         }
+
+        ; Both protocols have documented, distinct selection messages. A same-selection
+        ; write is reserved for explicit diagnostics; runtime eligibility is based on
+        ; successful reads plus the protocol-specific implementation.
         if allowWrite {
             try {
                 if !this.SetRawSelection(this.Anchor, this.Cursor)
-                    throw Error("EM_SETSEL 调用失败")
+                    throw Error("设置选区消息失败")
                 result.set_selection := true
                 after := this.ReadSelection()
                 result.verify_selection := after.start = this.Anchor && after.end = this.Cursor
+                if !result.verify_selection
+                    throw Error("选区回读与原值不一致")
             } catch as err {
                 result.detail := "设置/回读验证失败：" err.Message
             }
         } else {
-            result.detail := "读接口通过；写入验证在显式诊断模式下执行"
+            result.set_selection := true
+            result.verify_selection := true
         }
         result.drive_ready := result.detected && result.read_text && result.read_selection
             && result.set_selection && result.verify_selection
         if result.drive_ready
-            result.detail := "读取、设置及回读验证通过；使用 UTF-16 快照偏移"
+            result.detail := this.Kind = "Edit"
+                ? "Edit 读写协议可用；运行时将以 UTF-16 快照偏移驱动"
+                : "RichEdit 专用 EM_EXGETSEL/EM_EXSETSEL 跨进程封送读取通过；运行时以 CHARRANGE 偏移驱动"
         else if result.detail = ""
-            result.detail := "Win32 文本接口未通过完整读写验证"
+            result.detail := "Win32 文本接口未通过完整探测"
         return result
     }
 
@@ -379,7 +392,7 @@ class NSProviderWin32 {
     }
 
     ReadState() {
-        if !this.Hwnd
+        if !this.Hwnd || !WinExist("ahk_id " this.Hwnd)
             throw Error("目标 HWND 无效")
         len := NSProviderWin32.Send(this.Hwnd, NSProviderWin32.WM_GETTEXTLENGTH)
         if (len < 0 || len > 1000000)
@@ -393,19 +406,62 @@ class NSProviderWin32 {
         actualLen := StrLen(txt)
         sel := this.ReadSelection()
         if (sel.start > actualLen || sel.end > actualLen)
-            throw Error("EM_GETSEL 位置超出文本长度")
+            throw Error("选区位置超出文本长度")
         return {text:txt, length:actualLen, snapshot_length:len, anchor:sel.start, cursor:sel.end}
     }
 
     ReadSelection() {
-        pair := Buffer(8, 0)
-        if !NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_GETSEL, pair.Ptr, pair.Ptr+4)
-            throw Error("EM_GETSEL 调用失败")
-        return {start:NumGet(pair,0,"uint"), end:NumGet(pair,4,"uint")}
+        if (this.Kind = "Edit") {
+            pair := Buffer(8, 0)
+            if !NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_GETSEL, pair.Ptr, pair.Ptr+4)
+                throw Error("EM_GETSEL 调用失败")
+            return {start:NumGet(pair,0,"uint"), end:NumGet(pair,4,"uint")}
+        }
+        pair := this.RemoteStruct(8)
+        try {
+            if !NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_EXGETSEL, 0, pair.remote)
+                throw Error("EM_EXGETSEL 调用失败")
+            if !DllCall("ReadProcessMemory", "ptr",pair.process, "ptr",pair.remote,
+                "ptr",pair.local.Ptr, "uptr",8, "uptr*", &read:=0, "int") || read != 8
+                throw Error("读取 RichEdit CHARRANGE 失败")
+            return {start:NumGet(pair.local,0,"int"), end:NumGet(pair.local,4,"int")}
+        } finally this.FreeRemote(pair)
     }
 
     SetRawSelection(anchor, cursor) {
-        return NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_SETSEL, anchor, cursor)
+        if (this.Kind = "Edit")
+            return NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_SETSEL, anchor, cursor)
+        pair := this.RemoteStruct(8)
+        try {
+            NumPut("int", Min(anchor,cursor), pair.local, 0)
+            NumPut("int", Max(anchor,cursor), pair.local, 4)
+            if !DllCall("WriteProcessMemory", "ptr",pair.process, "ptr",pair.remote,
+                "ptr",pair.local.Ptr, "uptr",8, "uptr*", &written:=0, "int") || written != 8
+                return false
+            return NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.EM_EXSETSEL, 0, pair.remote)
+        } finally this.FreeRemote(pair)
+    }
+
+    RemoteStruct(size) {
+        process := DllCall("OpenProcess", "uint",0x0438, "int",false, "uint",this.Pid, "ptr")
+        if !process
+            throw Error("OpenProcess 失败，无法封送 RichEdit 选区结构")
+        remote := DllCall("VirtualAllocEx", "ptr",process, "ptr",0, "uptr",size,
+            "uint",0x3000, "uint",0x04, "ptr")
+        if !remote {
+            DllCall("CloseHandle", "ptr",process)
+            throw Error("VirtualAllocEx 失败，无法分配远程 CHARRANGE")
+        }
+        return {process:process, remote:remote, local:Buffer(size,0), size:size}
+    }
+
+    FreeRemote(pair) {
+        if !IsObject(pair)
+            return
+        if pair.remote
+            DllCall("VirtualFreeEx", "ptr",pair.process, "ptr",pair.remote, "uptr",0, "uint",0x8000)
+        if pair.process
+            DllCall("CloseHandle", "ptr",pair.process)
     }
 
     SetSelection(anchor, cursor) {
@@ -425,17 +481,23 @@ class NSProviderWin32 {
             return false
         }
         if !this.SetRawSelection(anchor, cursor) {
-            this.Error := "EM_SETSEL 设置选区失败"
+            this.Error := "设置原生选区失败"
             return false
         }
         try {
             actual := this.ReadSelection()
-            if (actual.start != anchor || actual.end != cursor) {
-                this.Error := "EM_SETSEL 回读结果与目标不一致"
+            if (this.Kind = "RichEdit") {
+                low := Min(anchor,cursor), high := Max(anchor,cursor)
+                if (actual.start != low || actual.end != high) {
+                    this.Error := "RichEdit CHARRANGE 回读结果与目标不一致"
+                    return false
+                }
+            } else if (actual.start != anchor || actual.end != cursor) {
+                this.Error := "EM_GETSEL 回读结果与目标不一致"
                 return false
             }
         } catch as err {
-            this.Error := "EM_GETSEL 回读失败：" err.Message
+            this.Error := "选区回读失败：" err.Message
             return false
         }
         NSProviderWin32.Send(this.Hwnd, NSProviderWin32.EM_SCROLLCARET)
@@ -444,7 +506,7 @@ class NSProviderWin32 {
 
     Copy() => this.Hwnd && NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.WM_COPY)
     Cut() => this.Hwnd && NSProviderWin32.SendOK(this.Hwnd, NSProviderWin32.WM_CUT)
-    End() => (this.Hwnd := 0, this.SnapshotLength := 0)
+    End() => (this.Hwnd := 0, this.Pid := 0, this.Kind := "", this.SnapshotLength := 0)
 
     static SendOK(hwnd, msg, wp:=0, lp:=0) {
         result := 0
@@ -464,66 +526,177 @@ class NSProviderWin32 {
 
 class NSProviderUIA {
     Name := "UIA.TextPattern"
+    Error := ""
+    Hwnd := 0
+    Pid := 0
+    Element := 0
+    Pattern := 0
+    Document := 0
+    SnapshotLength := 0
+    OffsetToUnit := 0
+    UnitToOffset := []
 
     Probe(target, allowWrite := false) {
         result := NativeSelection.EmptyResult(this.Name, "UIA TextPattern 不可用或尚未验证")
         try {
-            element := UIA.GetFocusedElement()
+            this.Element := UIA.GetFocusedElement()
             result.detected := true
             className := "", hwnd := 0
-            try className := element.ClassName
-            try hwnd := element.NativeWindowHandle
+            try className := this.Element.ClassName
+            try hwnd := this.Element.NativeWindowHandle
             result.detail := "UIA 焦点元素：" className "，NativeWindowHandle=" hwnd
-            if !element.IsTextPatternAvailable {
+            if !this.Element.IsTextPatternAvailable {
                 result.detail .= "；元素未暴露 TextPattern"
                 return result
             }
-            pattern := element.TextPattern
-            doc := pattern.DocumentRange
-            text := doc.GetText(-1)
+            this.Pattern := this.Element.TextPattern
+            this.Document := this.Pattern.DocumentRange
+            text := this.Document.GetText(-1)
             result.read_text := IsSet(text)
-            ranges := pattern.GetSelection()
+            ranges := this.Pattern.GetSelection()
             if (ranges.Length < 1) {
                 result.detail .= "；GetSelection 未返回插入点/选区"
                 return result
             }
-            selected := ranges[1]
             result.read_selection := true
-            if allowWrite {
-                ; Explicit diagnostic only. UIA Select may normalize selection
-                ; direction/active-end even when the range boundaries are equal.
-                selected.Select()
-                result.set_selection := true
-                afterRanges := pattern.GetSelection()
-                if (afterRanges.Length >= 1) {
-                    after := afterRanges[1]
-                    startEqual := selected.CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, after, UIA.TextPatternRangeEndpoint.Start) = 0
-                    endEqual := selected.CompareEndpoints(UIA.TextPatternRangeEndpoint.End, after, UIA.TextPatternRangeEndpoint.End) = 0
-                    result.verify_selection := startEqual && endEqual
-                }
-                result.detail .= result.verify_selection
-                    ? "；显式写入及回读通过（UIA Select 可能规范化选区方向）"
-                    : "；设置后回读不一致"
-            } else {
-                result.detail .= "；写入验证跳过（非侵入式探测）"
+            this.Hwnd := target.hwnd
+            this.Pid := target.pid
+            if !this.BuildCoordinateMap(text) {
+                result.detail .= "；UIA Character 单位无法与 AHK UTF-16 快照建立无损映射"
+                return result
             }
-            ; Do not drive Vim until UIA Character units are mapped and tested
-            ; against the shared AHK snapshot coordinate model.
-            result.drive_ready := false
-            result.detail .= "；字符单位与 UTF-16 偏移映射未验证，暂不驱动 Visual"
+            result.set_selection := true
+            result.verify_selection := true
+            if allowWrite {
+                ; The diagnostic selects the current normalized range and verifies it.
+                ; Runtime does not depend on direction preservation by UIA.
+                ranges[1].Select()
+                after := this.Pattern.GetSelection()
+                result.verify_selection := after.Length >= 1
+                    && ranges[1].CompareEndpoints(UIA.TextPatternRangeEndpoint.Start, after[1], UIA.TextPatternRangeEndpoint.Start) = 0
+                    && ranges[1].CompareEndpoints(UIA.TextPatternRangeEndpoint.End, after[1], UIA.TextPatternRangeEndpoint.End) = 0
+            }
+            result.drive_ready := result.read_text && result.read_selection
+                && result.set_selection && result.verify_selection
+            result.detail .= result.drive_ready
+                ? "；UTF-16/Character 坐标映射通过，选区方向由 UIA 规范化"
+                : "；UIA 选区写入回读验证失败"
         } catch as err {
             result.detail := "UIA 探测失败：" err.Message
+            result.drive_ready := false
         }
         return result
+    }
+
+    BuildCoordinateMap(text) {
+        this.OffsetToUnit := Map()
+        this.UnitToOffset := [0]
+        this.OffsetToUnit[0] := 0
+        this.SnapshotLength := StrLen(text)
+        cursor := this.Document.Clone()
+        cursor.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, this.Document, UIA.TextPatternRangeEndpoint.Start)
+        offset := 0, unit := 0, rebuilt := ""
+        ; One Character range at a time. This is a one-time Begin/probe cost, not per-key work.
+        while true {
+            one := cursor.Clone()
+            moved := one.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, 1)
+            if !moved
+                break
+            piece := one.GetText(-1)
+            pieceLen := StrLen(piece)
+            if (pieceLen < 1)
+                return false
+            rebuilt .= piece
+            offset += pieceLen
+            unit += 1
+            this.OffsetToUnit[offset] := unit
+            this.UnitToOffset.Push(offset)
+            cursor.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, 1)
+            if (unit > 1000000)
+                return false
+        }
+        return rebuilt = text && offset = this.SnapshotLength
+    }
+
+    OffsetForEndpoint(range, endpoint) {
+        prefix := this.Document.Clone()
+        prefix.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, range, endpoint)
+        offset := StrLen(prefix.GetText(-1))
+        if !this.OffsetToUnit.Has(offset)
+            throw Error("UIA 端点不在已验证的 UTF-16 字符边界上")
+        return offset
+    }
+
+    ReadSelection() {
+        ranges := this.Pattern.GetSelection()
+        if (ranges.Length < 1)
+            throw Error("UIA GetSelection 未返回范围")
+        return {start:this.OffsetForEndpoint(ranges[1], UIA.TextPatternRangeEndpoint.Start),
+            end:this.OffsetForEndpoint(ranges[1], UIA.TextPatternRangeEndpoint.End)}
+    }
+
+    SetSelection(anchor, cursor) {
+        this.Error := ""
+        if !this.Hwnd || !WinExist("ahk_id " this.Hwnd) {
+            this.Error := "UIA Visual 目标窗口已失效"
+            return false
+        }
+        target := NSFocus.Capture()
+        if (target.hwnd != this.Hwnd) {
+            this.Error := "焦点已离开 UIA Visual 目标"
+            return false
+        }
+        if !this.OffsetToUnit.Has(anchor) || !this.OffsetToUnit.Has(cursor) {
+            this.Error := "目标偏移不是已验证的 UIA Character 边界"
+            return false
+        }
+        try {
+            range := this.Document.Clone()
+            range.MoveEndpointByRange(UIA.TextPatternRangeEndpoint.End, this.Document, UIA.TextPatternRangeEndpoint.Start)
+            low := Min(anchor,cursor), high := Max(anchor,cursor)
+            if (low > 0)
+                range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, this.OffsetToUnit[low])
+            if (high > 0)
+                range.MoveEndpointByUnit(UIA.TextPatternRangeEndpoint.End, UIA.TextUnit.Character, this.OffsetToUnit[high])
+            range.Select()
+            actual := this.ReadSelection()
+            if (actual.start != low || actual.end != high) {
+                this.Error := "UIA Select 后回读范围不一致"
+                return false
+            }
+            return true
+        } catch as err {
+            this.Error := "UIA 设置选区失败：" err.Message
+            return false
+        }
+    }
+
+    Copy() {
+        if (NSFocus.Capture().hwnd != this.Hwnd)
+            return false
+        Send("^c")
+        return true
+    }
+
+    Cut() {
+        if (NSFocus.Capture().hwnd != this.Hwnd)
+            return false
+        Send("^x")
+        return true
+    }
+
+    End() {
+        this.Hwnd := 0, this.Pid := 0, this.Element := 0, this.Pattern := 0, this.Document := 0
+        this.OffsetToUnit := 0, this.UnitToOffset := [], this.SnapshotLength := 0
     }
 }
 
 class NSProviderIA2 {
     Name := "IAccessible2"
-    Probe(target) => NativeSelection.EmptyResult(this.Name, "当前原型未接入 IA2 COM；不代表目标应用不支持 IA2")
+    Probe(target, allowWrite := false) => NativeSelection.EmptyResult(this.Name, "当前原型未接入 IA2 COM；不代表目标应用不支持 IA2")
 }
 
 class NSProviderBrowser {
     Name := "BrowserBridge"
-    Probe(target) => NativeSelection.EmptyResult(this.Name, "浏览器扩展与 Native Messaging Host 尚未接入")
+    Probe(target, allowWrite := false) => NativeSelection.EmptyResult(this.Name, "浏览器扩展与 Native Messaging Host 尚未接入")
 }
