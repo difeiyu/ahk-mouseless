@@ -538,6 +538,7 @@ class NSProviderUIA {
     Pattern := 0
     Document := 0
     SnapshotLength := 0
+    SnapshotText := ""
     OffsetToUnit := 0
     UnitToOffset := []
     MapError := ""
@@ -659,6 +660,7 @@ class NSProviderUIA {
         this.UnitToOffset := [0]
         this.OffsetToUnit[0] := 0
         this.SnapshotLength := StrLen(text)
+        this.SnapshotText := text
         this.MapError := ""
 
         if (this.SnapshotLength > 20000) {
@@ -815,6 +817,9 @@ class NSProviderUIA {
                 . "，下界比较=" lowerCmp
                 . "，最近上界偏移=" this.UnitToOffset[lo + 1]
                 . "，上界比较=" upperCmp
+                . "，下界附近 UTF-16=" this.DescribeUtf16Window(this.UnitToOffset[lo])
+                . "，上界附近 UTF-16=" this.DescribeUtf16Window(this.UnitToOffset[lo + 1])
+                . "，换行映射=" this.DescribeLineBreaks(this.SnapshotText)
                 . "，选区文本=[" StrReplace(StrReplace(endpointText, "`r", "<CR>"), "`n", "<LF>") "]")
         }
         return this.UnitToOffset[lo + 1]
@@ -849,6 +854,22 @@ class NSProviderUIA {
         if !count
             return "(none)"
         return "[" summary (count > 20 ? ",..." : "") "] total=" count
+    }
+
+    DescribeUtf16Window(offset) {
+        text := this.SnapshotText
+        length := StrLen(text)
+        start := offset > 3 ? offset - 3 : 0
+        finish := offset + 3 < length ? offset + 3 : length
+        parts := []
+        Loop finish - start {
+            index := start + A_Index
+            ch := SubStr(text, index, 1)
+            code := Ord(ch)
+            shown := ch = "`r" ? "<CR>" : ch = "`n" ? "<LF>" : ch = "`t" ? "<TAB>" : ch
+            parts.Push((index - 1) ":" Format("U+{:04X}", code) "='" shown "'")
+        }
+        return "[" . (parts.Length ? StrJoin(parts, ",") : "(empty)") . "]"
     }
 
     ReadSelection() {
@@ -956,25 +977,34 @@ class NSProviderUIA {
             ; Range geometry verifies the selected span. The direction is
             ; retained from the keyboard command and stored as driver state.
             actual := ""
-            Loop 4 {
-                Sleep(15)
-                try actual := this.ReadSelection()
-                catch as readError {
-                    if (A_Index = 4)
-                        throw readError
-                    continue
-                }
-                if (actual.start = low && actual.end = high) {
-                    this.DriverAnchor := anchor
-                    this.DriverCursor := cursor
-                    return true
+            readAttempts := ""
+            attempt := 0
+            ; Chromium/ProseMirror may publish the updated TextPattern selection
+            ; asynchronously. Retry against an explicit bounded schedule.
+            for delay in [0, 30, 60, 100] {
+                attempt += 1
+                if (delay > 0)
+                    Sleep(delay)
+                try {
+                    actual := this.ReadSelection()
+                    readAttempts .= (readAttempts = "" ? "" : " | ")
+                        . "#" attempt " @" delay "ms: [" actual.start "," actual.end "]"
+                    if (actual.start = low && actual.end = high) {
+                        this.DriverAnchor := anchor
+                        this.DriverCursor := cursor
+                        return true
+                    }
+                } catch as readError {
+                    readAttempts .= (readAttempts = "" ? "" : " | ")
+                        . "#" attempt " @" delay "ms: ERROR " readError.Message
                 }
             }
 
-            this.Error := "UIA Selection Driver 范围回读不一致；目标 Anchor/ActiveCursor=["
+            this.Error := "UIA Selection Driver 回读验证失败；目标 Anchor/ActiveCursor=["
                 . anchor . "," . cursor . "]，期望范围=["
-                . low . "," . high . "]，实际=["
-                . (IsObject(actual) ? actual.start . "," . actual.end : "unavailable") . "]"
+                . low . "," . high . "]，最后实际=["
+                . (IsObject(actual) ? actual.start . "," . actual.end : "unavailable")
+                . "]，回读尝试=" . readAttempts
             return false
         } catch as err {
             this.Error := "UIA Selection Driver 失败：" this.DescribeException(err)
@@ -1021,7 +1051,7 @@ class NSProviderUIA {
 
     End() {
         this.Hwnd := 0, this.Pid := 0, this.Element := 0, this.Pattern := 0, this.Document := 0
-        this.OffsetToUnit := 0, this.UnitToOffset := [], this.SnapshotLength := 0
+        this.OffsetToUnit := 0, this.UnitToOffset := [], this.SnapshotLength := 0, this.SnapshotText := ""
         this.HasTextPattern2 := false
         this.DriverAnchor := -1, this.DriverCursor := -1
     }
