@@ -2,6 +2,9 @@
 ; Provider-based Visual selection + compatibility probe.
 ; All providers live in this file. NativeSelection is the facade
 ; consumed by Vim.ahk; unsupported providers are explicit stubs.
+; Runtime Visual currently permits classic Win32 Edit only. RichEdit
+; is detected separately but not driven until cross-process range
+; message marshalling is implemented and verified.
 ; ============================================================
 
 class NativeSelection {
@@ -314,9 +317,7 @@ class NSProviderWin32 {
 
     static IsSupportedClass(cls) {
         switch cls {
-            case "Edit", "RichEdit", "RichEdit20A", "RichEdit20W", "RichEdit50W",
-                 "RichEdit60W", "RICHEDIT", "RICHEDIT20A", "RICHEDIT20W",
-                 "RICHEDIT50W", "RICHEDIT60W", "RichEditD2DPT":
+            case "Edit":
                 return true
             default:
                 return false
@@ -330,7 +331,10 @@ class NSProviderWin32 {
             return result
         }
         if !NSProviderWin32.IsSupportedClass(target.class_name) {
-            result.detail := "焦点类名不属于 Edit/RichEdit：" target.class_name
+            result.detected := InStr(target.class_name, "RichEdit") || InStr(target.class_name, "RICHEDIT")
+            result.detail := result.detected
+                ? "RichEdit 已识别；专用 EM_EXGETSEL/EM_EXSETSEL 跨进程封送尚未实现，禁止按 Edit 协议驱动"
+                : "焦点类名不属于已实现的 Win32 Edit：" target.class_name
             return result
         }
         result.detected := true
