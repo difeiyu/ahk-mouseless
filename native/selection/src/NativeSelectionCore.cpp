@@ -6,6 +6,7 @@
 namespace {
 constexpr UINT kTimeoutMs = 700;
 constexpr UINT kEmGetSel = 0x00B0;
+constexpr UINT kEmSetSel = 0x00B1;
 
 enum class Provider { None, Edit, RichEdit, Keyboard };
 struct Session {
@@ -297,6 +298,10 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     if (g.provider == Provider::None || !sameFocus()) {
         g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
     }
+    LONG beforeStart = 0, beforeEnd = 0;
+    const bool canReadBefore = g.provider != Provider::Keyboard &&
+        readSelection(beforeStart, beforeEnd);
+
     int vk = 0; bool control = false;
     switch (command) {
         case 1: vk = VK_LEFT; break;
@@ -323,6 +328,30 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     g.lastVirtualKey = command == 9 ? VK_LEFT : vk;
     if (g.provider == Provider::Keyboard) g.keyboardMoved = true;
     if (g.provider != Provider::Keyboard && !refreshActiveFromNativeSelection()) {
+        const std::wstring cause = g_error;
+        if (canReadBefore && beforeStart == beforeEnd && sameFocus()) {
+            // A failed first movement must not leave the user's caret displaced.
+            // Roll back only when the pre-move state was a collapsed caret; do
+            // not rewrite a pre-existing selection whose direction may matter.
+            const bool sent = send(g.hwnd, kEmSetSel,
+                static_cast<WPARAM>(beforeStart), static_cast<LPARAM>(beforeEnd));
+            LONG restoredStart = -1, restoredEnd = -1;
+            if (sent && readSelection(restoredStart, restoredEnd) &&
+                restoredStart == beforeStart && restoredEnd == beforeEnd) {
+                g.anchor = g.active = beforeStart;
+                g.hasSelection = false;
+                g_error = cause + L"；已将原光标恢复到 " +
+                    std::to_wstring(beforeStart);
+            } else {
+                g_error = cause + L"；尝试恢复原光标失败，移动前范围=[" +
+                    std::to_wstring(beforeStart) + L"," +
+                    std::to_wstring(beforeEnd) + L"]";
+            }
+        } else if (canReadBefore) {
+            g_error = cause + L"；移动前范围=[" +
+                std::to_wstring(beforeStart) + L"," +
+                std::to_wstring(beforeEnd) + L"]";
+        }
         put(error, capacity, g_error); return 0;
     }
     put(error, capacity, L""); return 1;
