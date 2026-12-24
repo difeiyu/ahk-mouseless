@@ -213,8 +213,7 @@ bool refreshActiveFromNativeSelection() {
     if (end == g.anchor) { g.active = start; g.hasSelection = true; return true; }
     g_error = L"选区端点不再包含 Visual Anchor：Anchor=" +
         std::to_wstring(g.anchor) + L"，回读范围=[" +
-        std::to_wstring(start) + L"," + std::to_wstring(end) +
-        L"]；Provider=" + providerName();
+        std::to_wstring(start) + L"," + std::to_wstring(end) + L"]";
     return false;
 }
 std::wstring providerName() {
