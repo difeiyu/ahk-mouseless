@@ -542,6 +542,8 @@ class NSProviderUIA {
     UnitToOffset := []
     MapError := ""
     HasTextPattern2 := false
+    DriverAnchor := -1
+    DriverCursor := -1
 
     Probe(target, allowWrite := false) {
         result := NativeSelection.EmptyResult(this.Name, "UIA TextPattern 不可用或尚未验证")
@@ -890,30 +892,48 @@ class NSProviderUIA {
         }
 
         try {
-            startEp := UIA.TextPatternRangeEndpoint.Start
-            endEp := UIA.TextPatternRangeEndpoint.End
             anchorUnit := this.OffsetToUnit[anchor]
             cursorUnit := this.OffsetToUnit[cursor]
+            canContinue := false
+            fromUnit := anchorUnit
 
-            ; TextRange.Select() cannot encode direction. First collapse at the
-            ; requested Anchor, then let the focused editor's keyboard selection
-            ; driver extend toward ActiveCursor. This preserves native caret direction.
-            caret := this.Document.Clone()
-            caret.MoveEndpointByRange(startEp, this.Document, startEp)
-            caret.MoveEndpointByRange(endEp, this.Document, startEp)
-            if (anchorUnit > 0) {
-                moved := caret.MoveEndpointByUnit(endEp, UIA.TextUnit.Character, anchorUnit)
-                if (moved != anchorUnit)
-                    throw Error("Anchor 定位不完整：" moved "/" anchorUnit)
+            ; Keep the native anchor stable across ordinary hjkl movement.
+            ; Reusing the existing active caret avoids rebuilding the entire
+            ; selection from Anchor on every key press.
+            if (this.DriverAnchor = anchor && this.DriverCursor >= 0
+                && this.OffsetToUnit.Has(this.DriverCursor)) {
+                try current := this.ReadSelection()
+                catch
+                    current := ""
+                if (IsObject(current) && current.start = anchor && current.end = this.DriverCursor) {
+                    canContinue := true
+                    fromUnit := this.OffsetToUnit[this.DriverCursor]
+                }
             }
-            caret.MoveEndpointByRange(startEp, caret, endEp)
-            caret.Select()
 
-            positioned := this.ReadCaretOffset()
-            if (positioned != anchor)
-                throw Error("折叠定位后的 Caret 不一致；目标 Anchor=" anchor "，实际=" positioned)
+            if !canContinue {
+                ; TextRange.Select() cannot encode direction. Collapse at Anchor,
+                ; then use the focused editor's keyboard driver to extend selection.
+                startEp := UIA.TextPatternRangeEndpoint.Start
+                endEp := UIA.TextPatternRangeEndpoint.End
+                caret := this.Document.Clone()
+                caret.MoveEndpointByRange(startEp, this.Document, startEp)
+                caret.MoveEndpointByRange(endEp, this.Document, startEp)
+                if (anchorUnit > 0) {
+                    moved := caret.MoveEndpointByUnit(endEp, UIA.TextUnit.Character, anchorUnit)
+                    if (moved != anchorUnit)
+                        throw Error("Anchor 定位不完整：" moved "/" anchorUnit)
+                }
+                caret.MoveEndpointByRange(startEp, caret, endEp)
+                caret.Select()
 
-            delta := cursorUnit - anchorUnit
+                positioned := this.ReadCaretOffset()
+                if (positioned != anchor)
+                    throw Error("折叠定位后的 Caret 不一致；目标 Anchor=" anchor "，实际=" positioned)
+                fromUnit := anchorUnit
+            }
+
+            delta := cursorUnit - fromUnit
             if (delta > 0)
                 Send("+{Right " delta "}")
             else if (delta < 0)
@@ -929,8 +949,11 @@ class NSProviderUIA {
                         throw readError
                     continue
                 }
-                if (actual.start = anchor && actual.end = cursor)
+                if (actual.start = anchor && actual.end = cursor) {
+                    this.DriverAnchor := anchor
+                    this.DriverCursor := cursor
                     return true
+                }
             }
 
             this.Error := "UIA Selection Driver 回读不一致；目标 Anchor/ActiveCursor=["
@@ -972,6 +995,7 @@ class NSProviderUIA {
         this.Hwnd := 0, this.Pid := 0, this.Element := 0, this.Pattern := 0, this.Document := 0
         this.OffsetToUnit := 0, this.UnitToOffset := [], this.SnapshotLength := 0
         this.HasTextPattern2 := false
+        this.DriverAnchor := -1, this.DriverCursor := -1
     }
 }
 
