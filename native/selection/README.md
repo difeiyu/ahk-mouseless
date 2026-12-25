@@ -44,9 +44,12 @@ temporary native Shift+Arrow step, infers contraction versus expansion,
 reverses that step, and verifies restoration. If it cannot determine or
 restore the direction, startup fails instead of guessing.
 
-Movement is delegated to the control's native keyboard behavior. This retains
-application-specific grapheme, line-wrap and word-navigation semantics, but
-still depends on the target application processing injected keyboard input.
+Vertical, Home/End and word movement are delegated to the control's native
+keyboard behavior. Horizontal movement in Edit/RichEdit uses explicit native
+selection endpoints so it does not depend on Shift+Arrow event timing. The
+horizontal implementation advances UTF-16 code points (and treats surrogate
+pairs and CRLF as units); combining-mark grapheme clusters are not yet treated
+as a single unit.
 The current implementation uses an ordered `SendInput` batch and a short
 scheduling yield; that is not a formal target-thread completion barrier.
 
