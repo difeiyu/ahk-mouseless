@@ -481,8 +481,11 @@ int __stdcall NS_Collapse(wchar_t* error, int capacity) {
         // With no movement, the generic provider cannot know whether an
         // existing selection is present or which endpoint is active.
         if (!g.keyboardMoved) {
-            g_error = L"Keyboard Provider 无法确认初始选区的 Active 端；保留原生选区";
-            put(error, capacity, g_error); return 0;
+            // Visual began without any movement. Do not send an extra arrow:
+            // that would move a collapsed caret. A pre-existing DOM selection
+            // cannot be inspected by this keyboard-only provider.
+            put(error, capacity, L"");
+            return 1;
         }
         if (!sendKey(g.lastVirtualKey, false)) {
             put(error, capacity, g_error); return 0;
