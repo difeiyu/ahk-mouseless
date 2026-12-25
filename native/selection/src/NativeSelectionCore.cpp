@@ -465,11 +465,11 @@ int __stdcall NS_SelectLine(wchar_t* error, int capacity) {
         g.hasSelection = false;
     }
     if (!sendKey(VK_END, true)) { put(error, capacity, g_error); return 0; }
-    if (g.provider != Provider::Keyboard && !refreshActiveFromNativeSelection()) {
+    if (!isKeyboardProvider() && !refreshActiveFromNativeSelection()) {
         put(error, capacity, g_error); return 0;
     }
     g.lastVirtualKey = VK_END;
-    if (g.provider == Provider::Keyboard) g.keyboardMoved = true;
+    if (isKeyboardProvider()) g.keyboardMoved = true;
     put(error, capacity, L""); return 1;
 }
 int __stdcall NS_Collapse(wchar_t* error, int capacity) {
