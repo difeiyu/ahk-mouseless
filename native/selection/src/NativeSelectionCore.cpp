@@ -8,7 +8,7 @@ constexpr UINT kTimeoutMs = 700;
 constexpr UINT kEmGetSel = 0x00B0;
 constexpr UINT kEmSetSel = 0x00B1;
 
-enum class Provider { None, Edit, RichEdit, Keyboard };
+enum class Provider { None, Edit, RichEdit, Keyboard, ChromiumKeyboard };
 struct Session {
     Provider provider{Provider::None};
     HWND hwnd{};
@@ -43,6 +43,15 @@ HWND focusedWindow(HWND* foreground) {
 }
 bool isRichEdit(const std::wstring& name) {
     return name.rfind(L"RICHEDIT", 0) == 0 || name.rfind(L"RichEdit", 0) == 0;
+}
+bool isChromiumRenderer(const std::wstring& name) {
+    // Chromium/Edge renderer HWND used by focused input, textarea and
+    // contenteditable elements. DOM selection is owned by the renderer;
+    // Windows does not expose a matching native hwndCaret consistently.
+    return name.rfind(L"Chrome_RenderWidgetHostHWND", 0) == 0;
+}
+bool isKeyboardProvider() {
+    return isKeyboardProvider() || g.provider == Provider::ChromiumKeyboard;
 }
 bool send(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, LRESULT* result = nullptr) {
     DWORD_PTR value = 0;
@@ -221,17 +230,21 @@ std::wstring providerName() {
         case Provider::Edit: return L"NativeCore.Win32.Edit";
         case Provider::RichEdit: return L"NativeCore.Win32.RichEdit";
         case Provider::Keyboard: return L"NativeCore.Keyboard";
+        case Provider::ChromiumKeyboard: return L"NativeCore.Chromium.Keyboard";
         default: return L"None";
     }
 }
 bool beginKeyboard(HWND hwnd, HWND foreground, DWORD pid) {
+    const bool chromium = isChromiumRenderer(className(hwnd));
     const DWORD tid = GetWindowThreadProcessId(hwnd, nullptr);
     GUITHREADINFO info{sizeof(info)};
-    if (!tid || !GetGUIThreadInfo(tid, &info) || info.hwndCaret != hwnd) {
+    if (!chromium && (!tid || !GetGUIThreadInfo(tid, &info) || info.hwndCaret != hwnd)) {
         g_error = L"未知控件没有可确认的原生 Caret；拒绝猜测 Visual Anchor";
         return false;
     }
-    g.provider = Provider::Keyboard;
+    // Chromium renderer controls do not reliably publish a Win32 caret HWND.
+    // Use native keyboard navigation only; never claim DOM-range readback.
+    g.provider = chromium ? Provider::ChromiumKeyboard : Provider::Keyboard;
     g.hwnd = hwnd; g.foreground = foreground; g.pid = pid;
     g.anchor = g.active = 0; g.lastVirtualKey = VK_RIGHT;
     g.hasSelection = false; g.keyboardMoved = false;
@@ -298,9 +311,9 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
         g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
     }
     LONG beforeStart = 0, beforeEnd = 0;
-    const bool canReadBefore = g.provider != Provider::Keyboard &&
+    const bool canReadBefore = !isKeyboardProvider() &&
         readSelection(beforeStart, beforeEnd);
-    if (g.provider != Provider::Keyboard && !canReadBefore) {
+    if (!isKeyboardProvider() && !canReadBefore) {
         put(error, capacity, g_error);
         return 0;
     }
@@ -364,7 +377,7 @@ int __stdcall NS_SelectLine(wchar_t* error, int capacity) {
     if (g.provider == Provider::None || !sameFocus()) {
         g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
     }
-    if (g.provider == Provider::Keyboard) {
+    if (isKeyboardProvider()) {
         if (g.keyboardMoved && !sendKey(g.lastVirtualKey, false)) {
             put(error, capacity, g_error); return 0;
         }
@@ -380,7 +393,7 @@ int __stdcall NS_SelectLine(wchar_t* error, int capacity) {
         g.hasSelection = false;
     }
     if (!sendKey(VK_HOME, false)) { put(error, capacity, g_error); return 0; }
-    if (g.provider != Provider::Keyboard) {
+    if (!isKeyboardProvider()) {
         LONG start = 0, end = 0;
         if (!readSelection(start, end) || start != end) {
             g_error = L"Home 后无法确认行首 Caret"; put(error, capacity, g_error); return 0;
