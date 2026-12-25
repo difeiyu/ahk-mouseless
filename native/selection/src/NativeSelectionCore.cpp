@@ -24,6 +24,7 @@ struct Session {
     int lastVirtualKey{VK_RIGHT};
     bool hasSelection{};
     bool keyboardMoved{};
+    LONG preferredColumn{-1};
 };
 Session g;
 std::wstring g_error;
@@ -212,6 +213,60 @@ bool moveHorizontalNative(bool right) {
     g.active = target;
     g.hasSelection = target != g.anchor;
     g.lastVirtualKey = right ? VK_RIGHT : VK_LEFT;
+    g.preferredColumn = -1;
+    return true;
+}
+bool applyNativeActive(LONG target) {
+    if (!setSelection(g.anchor, target)) return false;
+    LONG start = -1, end = -1;
+    if (!readSelection(start, end) ||
+        (std::min)(start, end) != (std::min)(g.anchor, target) ||
+        (std::max)(start, end) != (std::max)(g.anchor, target)) {
+        g_error = L"原生设置选区后回读范围不匹配；拒绝更新 Visual Active";
+        return false;
+    }
+    g.active = target;
+    g.hasSelection = target != g.anchor;
+    return true;
+}
+bool moveVerticalNative(bool down) {
+    LRESULT line = -1, lineStart = -1, lineLength = -1;
+    if (!send(g.hwnd, kEmLineFromChar, static_cast<WPARAM>(g.active), 0, &line) ||
+        !send(g.hwnd, kEmLineIndex, static_cast<WPARAM>(line), 0, &lineStart) ||
+        !send(g.hwnd, kEmLineLength, static_cast<WPARAM>(g.active), 0, &lineLength) ||
+        lineStart < 0 || lineLength < 0) {
+        g_error = L"无法读取 Edit/RichEdit 当前行位置";
+        return false;
+    }
+    if (g.preferredColumn < 0)
+        g.preferredColumn = g.active - static_cast<LONG>(lineStart);
+    const LRESULT targetLine = line + (down ? 1 : -1);
+    if (targetLine < 0) return true;
+    LRESULT targetStart = -1;
+    if (!send(g.hwnd, kEmLineIndex, static_cast<WPARAM>(targetLine), 0, &targetStart) ||
+        targetStart < 0) return true; // document boundary: native no-op
+    LRESULT targetLength = -1;
+    if (!send(g.hwnd, kEmLineLength, static_cast<WPARAM>(targetStart), 0, &targetLength) ||
+        targetLength < 0) {
+        g_error = L"无法读取目标行长度";
+        return false;
+    }
+    const LONG target = static_cast<LONG>(targetStart +
+        (std::min)(static_cast<LONG>(g.preferredColumn), static_cast<LONG>(targetLength)));
+    return applyNativeActive(target);
+}
+bool moveLineEdgeNative(bool toEnd) {
+    LRESULT line = -1, lineStart = -1, lineLength = -1;
+    if (!send(g.hwnd, kEmLineFromChar, static_cast<WPARAM>(g.active), 0, &line) ||
+        !send(g.hwnd, kEmLineIndex, static_cast<WPARAM>(line), 0, &lineStart) ||
+        !send(g.hwnd, kEmLineLength, static_cast<WPARAM>(g.active), 0, &lineLength) ||
+        lineStart < 0 || lineLength < 0) {
+        g_error = L"无法读取 Edit/RichEdit 当前行边界";
+        return false;
+    }
+    const LONG target = static_cast<LONG>(lineStart + (toEnd ? lineLength : 0));
+    if (!applyNativeActive(target)) return false;
+    g.preferredColumn = -1;
     return true;
 }
 bool sameFocus() {
@@ -439,11 +494,18 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     if (g.provider == Provider::None || !sameFocus()) {
         g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
     }
-    if ((g.provider == Provider::Edit || g.provider == Provider::RichEdit) &&
-        (command == 1 || command == 2)) {
-        const bool ok = moveHorizontalNative(command == 2);
-        put(error, capacity, ok ? L"" : g_error);
-        return ok ? 1 : 0;
+    if (g.provider == Provider::Edit || g.provider == Provider::RichEdit) {
+        bool ok = false;
+        switch (command) {
+            case 1: case 2: ok = moveHorizontalNative(command == 2); break;
+            case 3: case 4: ok = moveVerticalNative(command == 4); break;
+            case 5: case 6: ok = moveLineEdgeNative(command == 6); break;
+            default: break; // word motions retain native keyboard semantics
+        }
+        if (command >= 1 && command <= 6) {
+            put(error, capacity, ok ? L"" : g_error);
+            return ok ? 1 : 0;
+        }
     }
     LONG beforeStart = 0, beforeEnd = 0;
     const bool canReadBefore = !isKeyboardProvider() &&
