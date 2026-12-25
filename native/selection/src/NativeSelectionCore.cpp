@@ -149,6 +149,68 @@ bool setSelection(LONG start, LONG end) {
     g_error = L"当前 Provider 不支持原生设置选区";
     return false;
 }
+bool moveHorizontalNative(bool right) {
+    if (g.provider != Provider::Edit && g.provider != Provider::RichEdit) return false;
+    const int length = GetWindowTextLengthW(g.hwnd);
+    if (length < 0 || length > 16 * 1024 * 1024) {
+        g_error = L"无法安全读取编辑控件文本长度";
+        return false;
+    }
+    std::wstring text(static_cast<size_t>(length) + 1, L'\\0');
+    const int copied = GetWindowTextW(g.hwnd, text.data(), length + 1);
+    if (copied < 0) {
+        g_error = L"无法读取编辑控件文本";
+        return false;
+    }
+    text.resize(static_cast<size_t>(copied));
+    if (g.active < 0 || static_cast<size_t>(g.active) > text.size()) {
+        g_error = L"Visual Active 超出编辑控件文本范围";
+        return false;
+    }
+
+    LONG target = g.active;
+    if (right) {
+        if (static_cast<size_t>(target) < text.size()) {
+            const wchar_t current = text[static_cast<size_t>(target)];
+            if (current == L'\\r' && static_cast<size_t>(target + 1) < text.size() &&
+                text[static_cast<size_t>(target + 1)] == L'\\n') {
+                target += 2;
+            } else if (current >= 0xD800 && current <= 0xDBFF &&
+                static_cast<size_t>(target + 1) < text.size() &&
+                text[static_cast<size_t>(target + 1)] >= 0xDC00 &&
+                text[static_cast<size_t>(target + 1)] <= 0xDFFF) {
+                target += 2;
+            } else {
+                ++target;
+            }
+        }
+    } else if (target > 0) {
+        const wchar_t previous = text[static_cast<size_t>(target - 1)];
+        if (previous == L'\\n' && target >= 2 &&
+            text[static_cast<size_t>(target - 2)] == L'\\r') {
+            target -= 2;
+        } else if (previous >= 0xDC00 && previous <= 0xDFFF && target >= 2 &&
+            text[static_cast<size_t>(target - 2)] >= 0xD800 &&
+            text[static_cast<size_t>(target - 2)] <= 0xDBFF) {
+            target -= 2;
+        } else {
+            --target;
+        }
+    }
+
+    if (!setSelection(g.anchor, target)) return false;
+    LONG start = -1, end = -1;
+    if (!readSelection(start, end) ||
+        (std::min)(start, end) != (std::min)(g.anchor, target) ||
+        (std::max)(start, end) != (std::max)(g.anchor, target)) {
+        g_error = L"原生设置选区后回读范围不匹配；拒绝更新 Visual Active";
+        return false;
+    }
+    g.active = target;
+    g.hasSelection = target != g.anchor;
+    g.lastVirtualKey = right ? VK_RIGHT : VK_LEFT;
+    return true;
+}
 bool sameFocus() {
     HWND foreground{};
     const HWND focused = focusedWindow(&foreground);
@@ -374,6 +436,12 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     if (g.provider == Provider::None || !sameFocus()) {
         g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
     }
+    if ((g.provider == Provider::Edit || g.provider == Provider::RichEdit) &&
+        (command == 1 || command == 2)) {
+        const bool ok = moveHorizontalNative(command == 2);
+        put(error, capacity, ok ? L"" : g_error);
+        return ok ? 1 : 0;
+    }
     LONG beforeStart = 0, beforeEnd = 0;
     const bool canReadBefore = !isKeyboardProvider() &&
         readSelection(beforeStart, beforeEnd);
@@ -495,8 +563,9 @@ int __stdcall NS_Collapse(wchar_t* error, int capacity) {
     }
     if (g.hasSelection) {
         const LONG expectedActive = g.active;
-        const int collapseKey = g.active >= g.anchor ? VK_RIGHT : VK_LEFT;
-        if (!sendKey(collapseKey, false)) { put(error, capacity, g_error); return 0; }
+        if (!setSelection(expectedActive, expectedActive)) {
+            put(error, capacity, g_error); return 0;
+        }
         LONG start = -1, end = -1;
         if (!readSelection(start, end) || start != end || start != expectedActive) {
             g_error = L"原生折叠后 Caret 未落在已验证的 Active 端";
