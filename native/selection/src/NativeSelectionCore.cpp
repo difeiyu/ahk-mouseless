@@ -51,7 +51,7 @@ bool isChromiumRenderer(const std::wstring& name) {
     return name.rfind(L"Chrome_RenderWidgetHostHWND", 0) == 0;
 }
 bool isKeyboardProvider() {
-    return isKeyboardProvider() || g.provider == Provider::ChromiumKeyboard;
+    return g.provider == Provider::Keyboard || g.provider == Provider::ChromiumKeyboard;
 }
 bool send(HWND hwnd, UINT message, WPARAM wp, LPARAM lp, LRESULT* result = nullptr) {
     DWORD_PTR value = 0;
@@ -342,8 +342,8 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
     // Word-end is Ctrl+Shift+Right followed by Shift+Left; the final
     // active end is therefore on the left side for subsequent collapse.
     g.lastVirtualKey = command == 9 ? VK_LEFT : vk;
-    if (g.provider == Provider::Keyboard) g.keyboardMoved = true;
-    if (g.provider != Provider::Keyboard && !refreshActiveFromNativeSelection()) {
+    if (isKeyboardProvider()) g.keyboardMoved = true;
+    if (!isKeyboardProvider() && !refreshActiveFromNativeSelection()) {
         const std::wstring cause = g_error;
         if (canReadBefore && beforeStart == beforeEnd && sameFocus()) {
             // A failed first movement must not leave the user's caret displaced.
@@ -414,7 +414,7 @@ int __stdcall NS_Collapse(wchar_t* error, int capacity) {
     if (g.provider == Provider::None || !sameFocus()) {
         g_error = L"Visual 会话失效或焦点已变化"; put(error, capacity, g_error); return 0;
     }
-    if (g.provider == Provider::Keyboard) {
+    if (isKeyboardProvider()) {
         // With no movement, the generic provider cannot know whether an
         // existing selection is present or which endpoint is active.
         if (!g.keyboardMoved) {
