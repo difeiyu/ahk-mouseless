@@ -9,6 +9,9 @@ constexpr UINT kEmGetSel = 0x00B0;
 constexpr UINT kEmSetSel = 0x00B1;
 constexpr UINT kEmExGetSel = 0x0434; // EM_EXGETSEL
 constexpr UINT kEmExSetSel = 0x0437; // EM_EXSETSEL
+constexpr UINT kEmLineFromChar = 0x00C9;
+constexpr UINT kEmLineIndex = 0x00BB;
+constexpr UINT kEmLineLength = 0x00C1;
 
 enum class Provider { None, Edit, RichEdit, Keyboard, ChromiumKeyboard };
 struct Session {
@@ -512,16 +515,37 @@ int __stdcall NS_SelectLine(wchar_t* error, int capacity) {
         if (g.keyboardMoved && !sendKey(g.lastVirtualKey, false)) {
             put(error, capacity, g_error); return 0;
         }
-    } else if (g.hasSelection) {
-        const LONG expectedActive = g.active;
-        const int collapseKey = g.active >= g.anchor ? VK_RIGHT : VK_LEFT;
-        if (!sendKey(collapseKey, false)) { put(error, capacity, g_error); return 0; }
-        LONG start = 0, end = 0;
-        if (!readSelection(start, end) || start != end || start != expectedActive) {
-            g_error = L"无法将现有选区折叠到已验证的 Active 端"; put(error, capacity, g_error); return 0;
+    } else {
+        if (g.hasSelection && !setSelection(g.active, g.active)) {
+            put(error, capacity, g_error); return 0;
         }
-        g.anchor = g.active = start;
-        g.hasSelection = false;
+        if (g.provider == Provider::Edit || g.provider == Provider::RichEdit) {
+            LRESULT line = 0, lineStart = 0, lineLength = 0;
+            if (!send(g.hwnd, kEmLineFromChar, static_cast<WPARAM>(g.active), 0, &line) ||
+                !send(g.hwnd, kEmLineIndex, static_cast<WPARAM>(line), 0, &lineStart) ||
+                !send(g.hwnd, kEmLineLength, static_cast<WPARAM>(g.active), 0, &lineLength) ||
+                lineStart < 0 || lineLength < 0) {
+                g_error = L"无法通过原生 Edit/RichEdit 行消息定位当前行";
+                put(error, capacity, g_error); return 0;
+            }
+            const LONG end = static_cast<LONG>(lineStart + lineLength);
+            if (!setSelection(static_cast<LONG>(lineStart), end)) {
+                put(error, capacity, g_error); return 0;
+            }
+            LONG start = -1, actualEnd = -1;
+            if (!readSelection(start, actualEnd) ||
+                (std::min)(start, actualEnd) != lineStart ||
+                (std::max)(start, actualEnd) != end) {
+                g_error = L"原生整行选区回读不匹配";
+                put(error, capacity, g_error); return 0;
+            }
+            g.anchor = static_cast<LONG>(lineStart);
+            g.active = end;
+            g.hasSelection = end != g.anchor;
+            g.lastVirtualKey = VK_END;
+            put(error, capacity, L"");
+            return 1;
+        }
     }
     if (!sendKey(VK_HOME, false)) { put(error, capacity, g_error); return 0; }
     if (!isKeyboardProvider()) {
