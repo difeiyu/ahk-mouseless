@@ -1,6 +1,6 @@
-; lib/Segment.ahk —— neru-segment-rs JSON C ABI wrapper
+; lib/Segment.ahk —— native/segment JSON C ABI wrapper
 ;
-; ABI (from neru-segment-rs/src/lib.rs):
+; ABI (from native/segment/src/lib.rs):
 ;   segment_version() -> char*
 ;   segment_detect_json(const char* utf8_json) -> char*
 ;   segment_free_string(char*) -> void
@@ -8,7 +8,7 @@
 ; Rust owns every returned string. This wrapper releases each one exactly once.
 
 class Segment {
-    static DllPath := A_ScriptDir "\segment.dll"
+    static DllPath := Paths.Bin("segment.dll")
     static Module := 0
     static Ready := false
     static Version := ""
@@ -16,7 +16,7 @@ class Segment {
     static Init(path := "") {
         if (path != "") {
             if !RegExMatch(path, "i)^[A-Z]:\\|^\\\\")
-                path := A_ScriptDir "\" path
+                path := Paths.Bin(path)
             Segment.DllPath := path
         }
 

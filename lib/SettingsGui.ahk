@@ -12,7 +12,7 @@
 ;   所以"可以被绑定的动作"由模块在 Declare 里显式声明（KB.Bind 的表），
 ;   面板读 KB.Items —— 声明即菜单，加一个模块不用动面板。
 ;
-; 调试：脚本目录下建一个空文件 gui-debug.flag，关键步骤会写进 gui-trace.txt。
+; 调试：在 logs\ 下建一个空文件 gui-debug.flag，关键步骤会写进 logs\gui-trace.txt。
 ; ============================================================
 
 class SettingsGui {
@@ -42,9 +42,9 @@ class SettingsGui {
     static Shortcut := A_Startup . "\AutoHotkey64.lnk"
 
     static Trace(s) {
-        if (!FileExist(A_ScriptDir . "\gui-debug.flag"))
+        if (!FileExist(Paths.Log("gui-debug.flag")))
             return
-        try FileAppend(FormatTime("HH:mm:ss") " " s "`n", A_ScriptDir . "\gui-trace.txt", "UTF-8")
+        try FileAppend(FormatTime("HH:mm:ss") " " s "`n", Paths.Log("gui-trace.txt"), "UTF-8")
     }
 
     ; ---------- 打开 ----------

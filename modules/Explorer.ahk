@@ -7,8 +7,8 @@
 ;   文件列表  Type=List  ClassName=UIItemsView     Name="项目视图"    （父 Pane: DUIListView）
 ; ============================================================
 
-; 依赖 UIA.ahk（放在脚本根目录）。注意 v2 的相对 #Include 是按"本文件所在目录"
-; 解析的文件，所以在 modules\ 里必须写 ..\UIA.ahk，写成 UIA.ahk 会找不到。
+; 依赖 UIA.ahk（vendor\ 目录）。注意 v2 的相对 #Include 是按"本文件所在目录"
+; 解析的文件；UIA.ahk 由入口统一 include，模块里不再各自引用。
 
 class Explorer {
     static GGMs := 300
@@ -45,29 +45,6 @@ class Explorer {
         })
     }
 
-
-    static CountRenderedItems(hwndExplorer) {
-        ; 获取文件列表容器（UIA 中通常为 List 控件）
-        listView := UIA.ElementFromHandle(hwndExplorer)
-        if !listView
-            return 0
-        
-        ; 统计当前 UIA 树中存在的 ListItem 数量
-        count := 0
-        try {
-            items := listView.FindAll({ControlType: UIA.ListItemControlTypeId})
-            count := items.Length
-        } catch {
-            ; 如果 FindAll 失败，退回遍历直接子元素
-            try {
-                for item in listView.GetChildren() {
-                    if (item.CurrentControlType = UIA.ListItemControlTypeId)
-                        count += 1
-                }
-            }
-        }
-        return count
-    }
 
     ; ---------- 通用 ----------
     static focusCenter(*) {

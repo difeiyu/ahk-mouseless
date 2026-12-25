@@ -57,7 +57,7 @@
 ;   block  实心方块（vim 的 block 手感）
 ;   box    空心方框（框体 = SetWindowRgn 挖掉中间，中间是真的"没有窗口"，
 ;          不是色键抠出来的 —— 见 SetRegion）
-;   png    carets\ 下的图片，白底会被 TransColor 抠掉
+;   png    assets\carets\ 下的图片，白底会被 TransColor 抠掉
 ; 默认 normal=box（绿色空心框）、visual=block（紫色实心块）。
 ;
 ; ------------------------------------------------------------------
@@ -75,7 +75,7 @@
 ; ============================================================
 
 #Requires AutoHotkey v2.0
-#Include ..\UIA.ahk
+#Include ..\vendor\UIA.ahk
 
 class CaretMarker {
     ; ---------- 运行时状态 ----------
@@ -120,7 +120,7 @@ class CaretMarker {
     static IdleMs := 900
     static ColorNormal := "35C759"
     static ColorVisual := "AF52DE"
-    static PngDir := A_ScriptDir . "\carets"
+    static PngDir := Paths.Asset("carets", "")
     static UseUia := true            ; 关掉就只走 GTI（见 config [Caret] UseUia）
     static Verbose := false
 
@@ -153,7 +153,10 @@ class CaretMarker {
         CaretMarker.IdleMs := Config.Num("Caret", "IdleMs", 900)
         CaretMarker.ColorNormal := Config.Get("Caret", "Color", "35C759")
         CaretMarker.ColorVisual := Config.Get("Caret", "ColorVisual", "AF52DE")
-        CaretMarker.PngDir := Config.Get("Caret", "PngDir", A_ScriptDir . "\carets")
+        pngDir := Config.Get("Caret", "PngDir", "carets")
+        if !RegExMatch(pngDir, "i)^[A-Z]:\\|^\\\\")
+            pngDir := Paths.AssetDir "\" pngDir
+        CaretMarker.PngDir := pngDir
         CaretMarker.UseUia := Config.Bool("Caret", "UseUia", 1)
         CaretMarker.Verbose := Config.Bool("Caret", "Verbose", 0)
 
@@ -189,6 +192,12 @@ class CaretMarker {
     static Show(state) {
         if (!CaretMarker.Enabled || App.DryRun)
             return 0
+        ; A1：首帧 Detect 可能走 UIA（~2ms），不在模式切换同步段里做；同槽留最新。
+        Async.Post(() => CaretMarker.ShowInner(state), "caret")
+        return 1
+    }
+
+    static ShowInner(state) {
         CaretMarker.State := (state = "visual") ? "visual" : "normal"
         CaretMarker.StartTimer()
         CaretMarker.Tick(true)          ; 进模式这一帧必须画出来（不受空闲判断影响）
@@ -521,7 +530,7 @@ class CaretMarker {
         return CaretMarker.Hwnd ? 1 : 0
     }
 
-    ; Shape=png：白底图 + TransColor 抠白（carets\ 下的素材就是这个约定）
+    ; Shape=png：白底图 + TransColor 抠白（assets\carets\ 下的素材就是这个约定）
     static SyncPicture(state, w, h) {
         file := CaretMarker.PngDir . "\" . (state = "visual" ? "visual" : "normal") . ".png"
         if (!FileExist(file))
@@ -546,10 +555,7 @@ class CaretMarker {
         return 1
     }
 
-    static RoundCorners(w, h) {
-        CaretMarker.SetRegion(CaretMarker.ShapeFor(CaretMarker.State), w, h)
-    }
-
+    ; ---------- 工具 ----------
     ; ============================================================
     ; 窗口形状（Shape=box 的空心就是靠这个，不是色键）
     ;

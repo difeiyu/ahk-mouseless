@@ -74,7 +74,7 @@ class DragWin {
                      . "`tcoord=" A_CoordModeMouse "`tactive=" act
                      . "`tcalc=" x "," y "`tactual=" ax "," ay "`toff=" DragWin.OffX "," DragWin.OffY
                      . "`tgap=" Round(DragWin.LastGap, 2) "`tmove=" Round(DragWin.LastMove, 2) "`n"
-                     , A_ScriptDir . "\drag-trace.log", "UTF-8")
+                     , Paths.Log("drag-trace.log"), "UTF-8")
     }
 
     ; 切换：没拖就开始，正在拖就放下
@@ -140,11 +140,11 @@ class DragWin {
         DragWin.LastMove := 0.0
         DragWin.Trace := Config.Bool("Mouse", "DragTrace", 0)
         if (DragWin.Trace) {
-            try FileDelete(A_ScriptDir . "\drag-trace.log")
+            try FileDelete(Paths.Log("drag-trace.log"))
             FileAppend("begin hwnd=" hwnd " win=" x "," y " cursor=" mx "," my
                      . " off=" DragWin.OffX "," DragWin.OffY
                      . " coord=" A_CoordModeMouse "`n"
-                     , A_ScriptDir . "\drag-trace.log", "UTF-8")
+                     , Paths.Log("drag-trace.log"), "UTF-8")
         }
 
         Util.Log("开始搬窗口 " hwnd "（" w "x" h "，偏移 " DragWin.OffX "," DragWin.OffY "）")

@@ -17,7 +17,7 @@
 ; ============================================================
 
 class SwallowLog {
-    static File := A_ScriptDir . "\swallow.ini"
+    static File := Paths.Ini("swallow")
     static Master := true            ; 是否真的吞键（纯吞键行是否生效）
     static Record := true            ; 是否记账
     static Data := Map()             ; "模式|键" → {n, last}

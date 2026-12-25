@@ -63,9 +63,8 @@ class WtMark {
             WtMark.Armed := true
             WtMark.Hwnd := c.hwnd
             WtMark.Stale := false
-            Util.SendEx(WtMark.Key)
-            Sleep(120)                        ; 等 WT 把 mark 模式点亮再往下走
-            Util.Log("打开 " WtMark.Exe " 的 mark 模式（" WtMark.Key "）")
+            ; A1：SendEx + 120ms 等待不在模式切换同步段里做，走异步槽补发
+            Async.Post(() => WtMark.ToggleMark(true), "wtmark")
             return
         }
         if (!WtMark.Armed)
@@ -73,12 +72,20 @@ class WtMark {
         if (WinExist("A") = WtMark.Hwnd) {    ; WT 还在前台 → 直接关
             WtMark.Armed := false
             WtMark.Stale := false
-            Util.SendEx(WtMark.Key)
+            Async.Post(() => WtMark.ToggleMark(false), "wtmark")
             Util.Log("关闭 " WtMark.Exe " 的 mark 模式（" WtMark.Key "）")
         } else {                              ; 已经切走了，别把 ^+M 打进别人窗口
             WtMark.Stale := true
             Util.Log("已离开 " WtMark.Exe "，mark 模式等回到该窗口时再关")
         }
+    }
+
+    ; 异步补发 mark 模式开/关。open=true 为点亮，false 为熄灭。
+    static ToggleMark(open) {
+        Util.SendEx(WtMark.Key)
+        Sleep(120)                            ; 等 WT 把 mark 模式点亮再往下走
+        if (open)
+            Util.Log("打开 " WtMark.Exe " 的 mark 模式（" WtMark.Key "）")
     }
 
     ; WT 重新拿到焦点：上一次没关掉的 mark 现在补关

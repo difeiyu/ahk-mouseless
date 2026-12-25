@@ -19,8 +19,8 @@ SetTitleMatchMode 2
 #Include lib\Wheel.ahk
 #Include lib\Indicator.ahk
 #Include lib\CaretMarker.ahk
-#Include UIA.ahk
-#Include JSON.ahk
+#Include vendor\UIA.ahk
+#Include vendor\JSON.ahk
 #Include lib\Segment.ahk
 #Include lib\HintProviders.ahk
 #Include lib\NativeSelection.ahk

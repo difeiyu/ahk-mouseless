@@ -1,8 +1,8 @@
 ; ============================================================
 ; modules/Vim.ahk —— normal / visual 两个模式
 ;
-; Visual 选区完全由 NativeSelection 驱动：不再使用 Send("+" spec)、
-; 不再依赖 SelPre / Vim.Dir。当前 Provider 仅支持标准 Win32 Edit。
+; Visual 选区通过 NativeSelection Facade 驱动；控件能力由 Provider 探测并选择。
+; Vim 不直接依赖 Win32 / UIA / IA2 等底层接口。
 ; normal 模式保留原有 Send 导航和编辑行为。
 ; ============================================================
 
@@ -12,16 +12,21 @@ class Vim {
     static Binds := 0
     static VisualBinds := 0
 
-    static FreeNormalLower := "cdfgmnqrstz"
-    static FreeNormalUpper := "BDEFGJKMNQRSTUWZ"
+    static FreeNormalLower := "cfmnqrtz"
+    static FreeNormalUpper := "BDEFJKMNQRTUWZ"
     static FreeVisualLower := "acdfgimnopqrstuvz"
     static FreeVisualUpper := "ABCDEFGIJKMNOPQRSTUVWXYZ"
+
+    static Pending := ""
+    static PendingTimer := 0
+    static ChordMs := 300
 
     static Declare() {
         if (!Config.Bool("Vim", "Enabled", 1))
             return
         Vim.Redo := Config.Get("Vim", "RedoKey", "^+z")
         Vim.Bar := Config.Bool("Vim", "ModeBar", 1)
+        Vim.ChordMs := Config.Num("Vim", "GGTimeout", 300)
 
         Modes.OnLeave("normal", (*) => Vim.Leave())
         Modes.OnLeave("visual", (*) => Vim.Leave())
@@ -33,13 +38,18 @@ class Vim {
             down:       {key: "j", desc: "normal：下移一行", fn: (*) => Vim.Go("{Down}")},
             up:         {key: "k", desc: "normal：上移一行", fn: (*) => Vim.Go("{Up}")},
             right:      {key: "l", desc: "normal：右移一格", fn: (*) => Vim.Go("{Right}")},
-            wordRight:  {key: "w", desc: "normal：下一个词首", fn: (*) => Vim.Go("^{Right}")},
+            wordRight:  {key: "w", desc: "normal：下一个词首（dw 时为删词）", fn: (*) => Vim.WordRightOrDelWord()},
             wordEnd:    {key: "e", desc: "normal：词尾", fn: (*) => Vim.Go("^{Right}{Left}")},
             wordLeft:   {key: "b", desc: "normal：上一个词首", fn: (*) => Vim.Go("^{Left}")},
             lineStart:  {key: "0|+H", desc: "normal：行首（0 或 H）", fn: (*) => Vim.Go("{Home}")},
             lineEnd:    {key: "+4|+L", desc: "normal：行尾（$ 或 L）", fn: (*) => Vim.Go("{End}")},
             del:        {key: "x", desc: "normal：删一个字符（x）", fn: (*) => Send("{Delete}")},
             backspace:  {key: "X", desc: "normal：退格（X）", fn: (*) => Send("{BackSpace}")},
+            insertChar: {key: "s", desc: "normal：删当前字符后进插入（s）", fn: (*) => Vim.InsertChar()},
+            insertLine: {key: "S", desc: "normal：删整行后进插入（S）", fn: (*) => Vim.InsertLine()},
+            docTop:     {key: "g", desc: "normal：gg 到文档首行（连击）", fn: (*) => Vim.PressG()},
+            docEnd:     {key: "G", desc: "normal：到文档末行（G）", fn: (*) => Vim.Go("^{End}")},
+            delChord:   {key: "d", desc: "normal：dd 删整行 / dw 删词（连击）", fn: (*) => Vim.PressD()},
             yankLine:   {key: "y", desc: "normal：复制整行（y）", fn: (*) => Vim.YankLine()},
             yankLineBig:{key: "Y", desc: "normal：复制整行（Y）", fn: (*) => Vim.YankLine()},
             paste:      {key: "p", desc: "normal：粘贴", fn: (*) => Send("^v")},
@@ -134,7 +144,7 @@ class Vim {
     static BeginVisual(*) {
         Modes.Enter("visual")
         Vim.ShowBar("visual")
-        Util.Log("进入 visual 模式（NativeSelection）")
+        Util.Log("进入 visual 模式（Provider: " NativeSelection.ProviderName "）")
         Util.Tip("visual：hjkl 移动 / H L 行首行尾 / y 复制 / x 剪切 / Esc 取消", 1600)
     }
 
@@ -157,6 +167,7 @@ class Vim {
 
     static Reset() {
         NativeSelection.End()
+        Vim.ClearPending()
     }
 
     static ShowBar(state) {
@@ -168,6 +179,74 @@ class Vim {
     static Go(keys) {
         if (keys != "")
             Send(keys)
+    }
+
+    ; ---- 和弦（gg / dd / dw）：首键挂起 ChordMs，二键判定；超时清挂起 ----
+    static PressG() {
+        if (Vim.Pending = "g") {
+            Vim.ClearPending()
+            Vim.Go("^{Home}")
+            return
+        }
+        Vim.ArmChord("g")
+    }
+
+    static PressD() {
+        if (Vim.Pending = "d") {
+            Vim.ClearPending()
+            Vim.DeleteLine()
+            return
+        }
+        Vim.ArmChord("d")
+    }
+
+    static WordRightOrDelWord() {
+        if (Vim.Pending = "d") {
+            Vim.ClearPending()
+            Vim.DeleteWord()
+            return
+        }
+        Vim.Go("^{Right}")
+    }
+
+    static ArmChord(k) {
+        Vim.ClearPending()
+        Vim.Pending := k
+        Vim.PendingTimer := SetTimer(ObjBindMethod(Vim, "ClearPending"), -Vim.ChordMs)
+    }
+
+    static ClearPending(*) {
+        if (Vim.PendingTimer) {
+            SetTimer(Vim.PendingTimer, 0)
+            Vim.PendingTimer := 0
+        }
+        Vim.Pending := ""
+    }
+
+    static InsertChar() {
+        Send("{Delete}")
+        Vim.Leave()
+    }
+
+    static InsertLine() {
+        Send("{Home}")
+        Sleep(15)
+        Send("+{End}")
+        Send("{Delete}")
+        Vim.Leave()
+    }
+
+    static DeleteLine() {
+        Send("{Home}")
+        Sleep(15)
+        Send("+{End}")
+        Send("{Delete}")
+    }
+
+    static DeleteWord() {
+        Send("+^{Right}")
+        Sleep(15)
+        Send("{Delete}")
     }
 
     static Edit(keys) {
@@ -233,4 +312,3 @@ class Vim {
 }
 
 Modules.Register(Vim)
-

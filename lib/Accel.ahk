@@ -1,7 +1,7 @@
 ﻿; ============================================================
 ; lib/Accel.ahk —— acc_model.dll（Rust 版速度模型）的绑定
 ;
-; 模型本身是 rs\acc_model.rs，由 rs\src\lib.rs 包成 C ABI。
+; 模型本身是 native\acc-model\acc_model.rs，由 native\acc-model\src\lib.rs 包成 C ABI。
 ; 它内部按**真实经过的时间**积分，所以和 TickMs 无关：
 ;   起步从 0 速度开始 → 慢慢加速 → 封顶 MaxSpeed
 ; 这就是用户说的"像 Windows 增强指针精度"的手感（neo 那套是一上来就 400px/s）。
@@ -62,10 +62,8 @@ class Accel {
             Accel.H := 0
         }
 
-        ; 找 DLL：先找脚本目录，再找上一级（test\ 里的脚本用得到）
-        p := A_ScriptDir "\" file
-        if (!FileExist(p) && FileExist(A_ScriptDir "\..\" file))
-            p := A_ScriptDir "\..\" file
+        ; 找 DLL：先 bin/，再回退脚本根目录 / 上一级（test\ 里的脚本用得到）
+        p := Paths.Bin(file)
         Accel.Path := p
         Accel.Ratio := (ratio > 0) ? ratio : 2000.0
         Accel.MaxSpeed := (maxSpeed > 0) ? maxSpeed : Accel.Ratio

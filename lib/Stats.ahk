@@ -16,7 +16,7 @@
 ; ============================================================
 
 class Stats {
-    static File := A_ScriptDir . "\stats.ini"
+    static File := Paths.Ini("stats")
     static Data := Map()        ; id -> {n, first, last}
     static Loaded := false
     static Dirty := false

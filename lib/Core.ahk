@@ -24,6 +24,7 @@
 ; Util.Log / Util.Tip，以前靠"宿主记得先 include Util"这条口头约定；一旦宿主漏了，
 ; #Warn All 会弹"局部变量 Util 可能未赋值"的警告框把脚本卡死（实测于 ws-probe）。
 ; AHK v2 对同一个文件的重复 #Include 只算一次，所以各入口里原来那行不用删。
+#Include Paths.ahk
 #Include Util.ahk
 #Include Keys.ahk
 #Include Stats.ahk
@@ -49,6 +50,10 @@
 ; v1.5：系统窗口/控件事件（SetWinEventHook）。模块想用"切窗口 / 窗口没了"这类信号
 ; 时直接用 Events.On(...)，不用自己写 SetTimer 轮询。
 #Include Events.ahk
+
+; A1：异步收尾调度（Generation ID 防过期）+ 同步段耗时度量
+#Include Async.ahk
+#Include Perf.ahk
 
 ; 注意：Array.Has() 在 v2 里是按"索引"判断，不是按"值"。
 ; 判断某个值是否在列表里必须自己遍历。
@@ -90,7 +95,6 @@ class Modes {
     static FocusExit := true          ; [General] FocusExit=0 关掉"切窗口回主模式"
     static MyPid := 0
     static Subscribed := false        ; 是否已订阅窗口事件
-    static Watching := false          ; v1.6 起恒为 false（不再轮询，旧断言兼容用）
     static Reason := "hotkey"         ; 本次切换的原因：hotkey / focus / vis-exit / ...
 
     ; ---------- v1.6.1：按窗口记模式 ----------
@@ -102,6 +106,16 @@ class Modes {
     ;     （主动退了就说明不想再被拽回去）；窗口销毁也删。
     ; 开关：config.ini [General] RememberMode=0
     static Mem := Map()               ; hwnd → "normal" / "mouse"
+    ; v1.8.7（B1）：用户在这个窗口里**主动退出**过某个模式的"墓碑"。
+    ; 为什么单靠删 Mem 不够：记忆是挂在 hwnd 上的，而窗口可以被"隐藏再显示"
+    ; （Windows Terminal 的自动隐藏 / quake 就是）甚至销毁重建；重建后 hwnd 变了，
+    ; 删掉的是旧钥匙，新的那把又能从窗口状态（winstate.ini）里被写回 mouse，
+    ; 于是一次主动 Esc 之后，下次回到这个窗口又被拽进鼠标模式。
+    ; 键用**窗口身份令牌**（exe 完整路径 | 类 | 标题，见 WindowIdentity）而不是 hwnd，
+    ; 所以窗口重建也认得出来同一扇窗。
+    ; 规则：主动退出（reason≠focus）就立碑，恢复入口（OnFocus 第 3 步）见碑不恢复；
+    ; 用户在这个窗口里主动进任意非 base 模式时拆碑。
+    static Exited := Map()            ; 身份令牌 → 主动退出时的 A_TickCount
     static CurHwnd := 0               ; 进非 base 模式时那个前台窗口
     static Remember := true
     ; v1.6.3：有些模式是"临时挂在一个公共窗口上的"，记下来只有坏处。
@@ -202,6 +216,8 @@ class Modes {
             Util.Log("未知模式，忽略切换：" name)
             return
         }
+        Async.Bump()                        ; 新代次：旧模式遗留的异步任务全部过期
+        perf0 := Perf.Now()
         ctx := Modes.Ctx(old, name, reason)
         Modes.Call(old, "leave", ctx)
         Modes.Current := name
@@ -212,14 +228,22 @@ class Modes {
             Modes.CurHwnd := ctx.hwnd
             if (Modes.Remember && ctx.hwnd && Modes.Remembers(name))
                 Modes.Mem[ctx.hwnd] := (name = "visual") ? "normal" : name
+            ; 用户主动进来了 → 拆掉这个窗口的"墓碑"（见 Modes.Exited 的说明）
+            if (ctx.hwnd && Modes.Exited.Has(Modes.TombKey(ctx.hwnd)))
+                Modes.Exited.Delete(Modes.TombKey(ctx.hwnd))
         } else if (Modes.Remember && old != "base" && reason != "focus" && Modes.CurHwnd) {
             ; 主动退出（Esc / Ctrl+[ / 编辑键 / 鼠标模式 Esc）→ 这个窗口不该再有记忆，
             ; 否则下次切回来又把你拽进刚退掉的模式。只有"切窗口"（reason=focus）保留。
             ; 注意 Map.Delete 删不存在的键会抛 "Key not found"，必须先 Has。
             if (Modes.Mem.Has(Modes.CurHwnd))
                 Modes.Mem.Delete(Modes.CurHwnd)
+            ; 并且立碑：即使这个窗口后面被隐藏/重建、记忆又从窗口状态里写回来，
+            ; 恢复入口见到碑就跳过（B1：WT 自动隐藏窗口时 Esc 后又被拽进鼠标模式）。
+            Modes.Exited[Modes.TombKey(Modes.CurHwnd)] := A_TickCount
         }
+        Perf.Mark("mode.sync", perf0)       ; 同步段：状态翻转 + 记账（不含 enter 钩子重活）
         Modes.Call(name, "enter", ctx)
+        Perf.Mark("mode.to", perf0)
         Modes.Reason := "hotkey"
         if (name != "base" && Modes.FocusExit)
             Modes.Subscribe()
@@ -253,6 +277,16 @@ class Modes {
             return 0
         r := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 3, "Ptr")   ; GA_ROOTOWNER
         return r ? r : hwnd
+    }
+
+    ; 窗口的"身份令牌"（exe 完整路径 | 类 | 标题）。墓碑用它当键，窗口销毁重建也认得出来。
+    ; 拿不到身份就退回 hwnd（至少比不记强）。只在"主动退出 / 恢复前检查"这种低频路径上用。
+    static TombKey(hwnd) {
+        if (!hwnd)
+            return 0
+        k := 0
+        try k := WindowIdentity.Key(WindowIdentity.Of(hwnd))
+        return k ? k : hwnd
     }
 
     ; 窗口的客户区是不是空的（0×0）。"幽灵前台"的判据之一，见 OnFocus。
@@ -385,6 +419,13 @@ class Modes {
         want := Modes.Mem.Has(nh) ? Modes.Mem[nh] : "base"
         if (want = "base" || want = Modes.Current)
             return
+        ; 用户在**这个窗口**里主动退出过 → 记忆不可信（可能是窗口重建后从窗口状态写回来的），
+        ; 直接抹掉这条记忆，不再恢复。见 Modes.Exited 的说明。
+        if (Modes.Exited.Has(Modes.TombKey(nh))) {
+            Util.Log("窗口 " nh " 记的是 " want "，但用户已主动退出过，跳过恢复并抹掉记忆")
+            Modes.Mem.Delete(nh)
+            return
+        }
         if (!Modes.Resume.Has(want)) {
             Util.Log("窗口 " nh " 记的是 " want "，但没有模块注册恢复入口")
             return
@@ -393,6 +434,19 @@ class Modes {
         try Modes.Resume[want].Call()
         catch as err
             Util.Log("恢复模式失败（" want "）：" err.Message)
+        ; 对齐记忆钥匙：恢复入口里的 Modes.Enter 记的是"此刻的前台窗口"，
+        ; 而"隐藏再显示"型窗口（WT 自动隐藏 / quake）在恢复瞬间前台可能还是上一个窗口，
+        ; CurHwnd 就会记到别人身上 —— 之后在那个窗口按 Esc 删的是别人的钥匙，
+        ; 这个窗口的 mouse 记忆还在，下次回来又被拽进模式（B1 的根因之一）。
+        ; 这里一律以"我们正在恢复的那个窗口" nh 为准重新对齐。
+        if (Modes.Current != "base" && Modes.CurHwnd != nh) {
+            if (Modes.CurHwnd && Modes.Mem.Has(Modes.CurHwnd))
+                Modes.Mem.Delete(Modes.CurHwnd)
+            Modes.CurHwnd := nh
+            if (Modes.Remember && Modes.Remembers(Modes.Current))
+                Modes.Mem[nh] := (Modes.Current = "visual") ? "normal" : Modes.Current
+            Util.Log("恢复后对齐窗口记忆：CurHwnd → " nh)
+        }
     }
 
     ; 窗口销毁 → 把它那条记忆删掉，别让 hwnd 复用后"继承"上一个窗口的模式
@@ -407,6 +461,10 @@ class Modes {
             Modes.Mem.Delete(h)
             Util.Log("窗口 " h " 已销毁，删掉它的模式记忆")
         }
+        ; 墓碑按身份令牌记，窗口销毁时**不能**跟着删：WT 自动隐藏这类窗口会藏/重建，
+        ; 一旦连同墓碑一起清掉，重建后又会被窗口状态里的 mouse 拽回去。
+        ; 只在 hwnd 真的被回收给别人时才需要清（这里无从判断，宁可留着：
+        ; 用户下次主动进模式会拆碑，见 Modes.To）。
     }
 }
 
@@ -455,18 +513,7 @@ class Apps {
     static Spec(name) {
         if (Apps.Alias.Has(name))
             return Apps.Alias[name]
-        return "exe:" name                      ; 没登记的名字按进程名判（兼容旧写法）
-    }
-
-    static HitName(name, target := "A") {
-        return AppMatcher.Hit(Apps.Spec(name), target)
-    }
-
-    static Active(name) {
-        ; 允许直接传规则串（模块里写 app: "exe:foo.exe&class:Bar" 这种）
-        if (InStr(name, ":") || InStr(name, "|") || InStr(name, "&"))
-            return AppMatcher.Hit(name)
-        return AppMatcher.Hit(Apps.Spec(name))
+        return "exe:" name
     }
 
     ; 匹配串（KB 里 app 字段）：字符串或对象都行
@@ -555,7 +602,7 @@ class Guards {
 }
 
 class Config {
-    static Ini := A_ScriptDir "\config.ini"
+    static Ini := Paths.Ini("config")
     static Cache := Map()
 
     static Get(section, key, def) {
@@ -1094,8 +1141,6 @@ class KB {
         return out
     }
 
-    static Predicate(mode, app, guard, exempt) => (*) => KB.Eligible({Mode: mode, App: app, Guard: guard, Id: "", Key: ""}, exempt)
-
     ; 鼠标模式是全模态层：进入后只有鼠标键与 AlwaysOn 有效，
     ; 其余绑定（导航 / 资源管理器 / 虚拟桌面）一律让位，按键原样透传给系统。
     static Modal := true
@@ -1134,17 +1179,8 @@ class KB {
         return out
     }
 
-    ; 两种调用形式都支持（v1.7.0 起推荐传绑定对象）：
-    ;   KB.Eligible(b, exempt)                        ← 新：能按动作 ID 判 AlwaysOn
-    ;   KB.Eligible(mode, app, guard, exempt)         ← 旧：v11.ahk 等老测试还在用
-    static Eligible(b, p2 := "*", p3 := 0, p4 := false) {
-        if (!IsObject(b)) {
-            ; 旧形参没有 Pure/Id/Key —— 补齐成"非纯吞键"，否则下面 b.Pure 会抛
-            ; "This value of type Object has no property named Pure"（v11 实测）
-            b := {Mode: b, App: p2, Guard: p3, Id: "", Key: "", Pure: false}
-            exempt := p4
-        } else
-            exempt := p2
+    ; 入参是绑定对象（b.Mode/b.App/b.Guard/b.Id/b.Key/b.Pure）。
+    static Eligible(b, exempt := false) {
         ; 排除名单最先判：命中就整体让位，连 AlwaysOn 也不例外
         if (Apps.Excluded())
             return false
@@ -1170,22 +1206,22 @@ class KB {
         return true
     }
 
-    static Handler(b) => (*) => KB.Fire(b)
-
     ; 所有热键统一兜底：出错只提示，绝不让异常杀死热键线程
     ; [General] FireLog=1 时，每命中一条就把「时间 键 动作ID 说明」追加到 fire.log。
     ; 排查"按了没反应"用它最快：没日志 = 根本没派发；有日志 = 派发了但动作没生效。
     static FireLog := false
     static Fire(b) {
+        perf0 := Perf.Now()
         try {
             if (KB.FireLog)
                 try FileAppend(FormatTime("HH:mm:ss") "`t" b.Key "`t" b.Id "`t" b.Desc "`n"
-                             , A_ScriptDir . "\fire.log", "UTF-8")
+                             , Paths.Log("fire.log"), "UTF-8")
             if (b.Id != "")
                 Stats.Hit(b.Id)          ; 计数点在"守卫已通过、动作将执行"这一瞬间
             ; v1.7.0（T3）：热键层吞掉的键也进吞键记录（钩子层那份在 KeyGuard 里记）
             if (b.HasProp("Pure") && b.Pure)
                 SwallowLog.Hit(b.Mode, b.Key)
+            Perf.Mark("kb.fire", perf0)
             b.Fn.Call()
         } catch as e {
             Util.Tip("✘ " b.Desc "：" e.Message, 3000)
@@ -1267,7 +1303,7 @@ class Modules {
 }
 
 class App {
-    static Version := "1.8.6"
+    static Version := "1.9.0"
     static DryRun := false
     static SettingsRequested := false
     static ModuleReport := 0
@@ -1294,6 +1330,7 @@ class App {
         Stats.Enabled := Config.Bool("General", "StatsEnabled", 1)
         KB.FireLog := Config.Bool("General", "FireLog", 0)
         Modes.FocusExit := Config.Bool("General", "FocusExit", 1)
+        Perf.Init()                    ; A1：同步段耗时度量（默认关）
         SwallowLog.Init()              ; v1.7.0（T3）：吞键总开关 / 记录开关
 
         ; 1) 热字串（自检时跳过：它一旦装上就真的会触发）
@@ -1342,6 +1379,8 @@ class App {
         OnExit((*) => Stats.Save())    ; 退出/重载前把计数落盘
         OnExit((*) => WinState.Save()) ; 同上：窗口状态
         OnExit((*) => SwallowLog.Save())
+        OnExit((*) => Util.FlushLog()) ; A1：缓冲日志落盘
+        OnExit((*) => Async.Flush())   ; A1：异步收尾同步放完
         App.WatchConfig()
         App.Report()
     }
@@ -1356,7 +1395,7 @@ class App {
     static WatchConfig() {
         if (!Config.Bool("General", "WatchIni", 1))
             return
-        for f in [Config.Ini, Keys.File, A_ScriptDir . "\hotstrings.txt"] {
+        for f in [Config.Ini, Keys.File, Paths.ConfigFile("hotstrings.txt")] {
             if (!FileExist(f))
                 continue
             App.Watched.Push(f)
@@ -1600,12 +1639,38 @@ class ModeBar {
         try WinSetRegion("0-0 W" ModeBar.W " H" ModeBar.H " R" ModeBar.Radius "-" ModeBar.Radius, ModeBar.Gui.Hwnd)
     }
 
-    static Show(state, color := "") {
+    ; v1.8.8：原来这里写的是 `MonitorGetFromWindow(...)` —— **这个函数根本不存在**，
+    ; 因为有 `try` 兜着，运行时静默退回"按主屏宽度居中"，只有 #Warn 会在
+    ; `test\logic.ahk` 里把它炸成弹框（2026-12-25 实测：整个回归测试卡在警告框上）。
+    ; v2 没有这个内建，按"窗口中心点落在哪个显示器矩形里"自己找。
+    static MonitorOfWindow(hwnd) {
+        if (!hwnd)
+            return MonitorGetPrimary()
+        rc := Buffer(16, 0)
+        if (!DllCall("GetWindowRect", "Ptr", hwnd, "Ptr", rc))
+            return MonitorGetPrimary()
+        cx := (NumGet(rc, 0, "Int") + NumGet(rc, 8, "Int")) // 2
+        cy := (NumGet(rc, 4, "Int") + NumGet(rc, 12, "Int")) // 2
+        loop MonitorGetCount() {
+            l := 0, t := 0, r := 0, b := 0
+            try MonitorGet(A_Index, &l, &t, &r, &b)
+            catch
+                continue
+            if (cx >= l && cx < r && cy >= t && cy < b)
+                return A_Index
+        }
+        return MonitorGetPrimary()
+    }
+
+    ; A1：模式条 GUI 重绘不在模式切换同步段里做；同槽只保留最新一条。
+    static Show(state, color := "") => Async.Post(() => ModeBar.ShowInner(state, color), "modebar")
+
+    static ShowInner(state, color := "") {
         c := ModeBar.Colors.Has(state) ? ModeBar.Colors[state] : color
         if (c = "") {
             if (ModeBar.Dir = -1)
                 return 1
-            return ModeBar.Hide()
+            return ModeBar.HideInner()
         }
 
         ModeBar.State := state
@@ -1625,7 +1690,7 @@ class ModeBar {
         x := (A_ScreenWidth - ModeBar.W) // 2
         y := 12
         try {
-            monitor := MonitorGetFromWindow(WinExist("A"))
+            monitor := ModeBar.MonitorOfWindow(WinExist("A"))
             MonitorGet(monitor, &left, &top, &right, &bottom)
             x := left + ((right - left) - ModeBar.W) // 2
             y := top + 12
@@ -1689,7 +1754,9 @@ class ModeBar {
         }
     }
 
-    static Hide(*) {
+    static Hide(*) => Async.Post(() => ModeBar.HideInner(), "modebar")
+
+    static HideInner(*) {
         ModeBar.State := ""
         if !ModeBar.Gui
             return 1

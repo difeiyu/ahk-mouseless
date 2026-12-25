@@ -6,6 +6,9 @@ class Util {
     static Token := 0
     static Debug := false             ; 排障开关：打开后 SendEx 的每次发送都写进 ahk.log
     static LogFile := A_ScriptDir "\ahk.log"
+    static LogQueue := []             ; 待落盘日志行（A1：磁盘 IO 移出输入热路径）
+    static LogTimerOn := false
+    static LogFlushFn := (*) => Util.FlushLog()
 
     ; 短暂提示；ms=0 表示立刻清除
     static Tip(text, ms := 1500) {
@@ -17,9 +20,31 @@ class Util {
         SetTimer(() => ToolTip(), -ms)
     }
 
+    ; 日志先入队，120ms 内攒一批再写盘；热键 / 模式切换线程不被 FileAppend 卡住。
+    ; 自检（DryRun）下同步写，保持测试可观察。
     static Log(text) {
-        try FileAppend(FormatTime("yyyy-MM-dd HH:mm:ss") "  " text "`n"
-                     , Util.LogFile, "UTF-8")
+        line := FormatTime("yyyy-MM-dd HH:mm:ss") "  " text "`n"
+        if (App.DryRun) {
+            try FileAppend(line, Util.LogFile, "UTF-8")
+            return
+        }
+        Util.LogQueue.Push(line)
+        if (!Util.LogTimerOn) {
+            Util.LogTimerOn := true
+            SetTimer(Util.LogFlushFn, -120)
+        }
+    }
+
+    static FlushLog(*) {
+        Util.LogTimerOn := false
+        if (!Util.LogQueue.Length)
+            return
+        q := Util.LogQueue
+        Util.LogQueue := []
+        text := ""
+        for line in q
+            text .= line
+        try FileAppend(text, Util.LogFile, "UTF-8")
     }
 
     static OpenLog(*) {

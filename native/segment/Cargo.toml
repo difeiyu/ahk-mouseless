@@ -1,0 +1,26 @@
+[package]
+name = "neru-segment-rs"
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+description = "Rust DLL prototype for screenshot segmentation and AHK integration"
+
+[lib]
+name = "segment"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

@@ -38,12 +38,27 @@ class KeyGuard {
     static Watch := Map()         ; vk → 1  只吞重复
     static Installed := false
     static Blocked := 0           ; 记账：一共吞了多少个键（排查用）
+    ; v1.8.8（B2）：**陷阱键**。这个键（鼠标模式的 Esc）在钩子层直接吞掉，
+    ; 再由 Tick 轮询 TakeTrap() 派发动作 —— 不去问 AHK 的热键层。
+    ; 原因见 Proc 里的注释：热键层"这个键该不该被接管"是**按条件现算**的，
+    ; 只要有一刻算不对（模式状态、线程时序、合并热键），键就原样漏给前台，
+    ; 于是 Esc=关闭的窗口（任务管理器、PowerToys 速览这类 WinUI 窗口）直接被关掉。
+    ; 钩子层是"系统分发之前"，它说吞就是吞，不存在漏。
+    static TrapVk := 0
+    static TrapHit := 0
 
     ; keys 可以是 "j" / "LCtrl" / "vk4A" 这类 AHK 键名
-    static Start(blockKeys, watchKeys := []) {
+    static Start(blockKeys, watchKeys := [], trapKey := "") {
         KeyGuard.Block := KeyGuard.VkSet(blockKeys)
         KeyGuard.Watch := KeyGuard.VkSet(watchKeys)
         KeyGuard.Down := Map()
+        KeyGuard.TrapVk := 0
+        KeyGuard.TrapHit := 0
+        if (trapKey != "") {
+            vk := 0
+            try vk := GetKeyVK(trapKey)
+            KeyGuard.TrapVk := vk
+        }
         KeyGuard.Active := true
         if (KeyGuard.Installed)
             return true
@@ -65,6 +80,8 @@ class KeyGuard {
     static Stop(*) {
         KeyGuard.Active := false
         KeyGuard.Down := Map()
+        KeyGuard.TrapVk := 0
+        KeyGuard.TrapHit := 0
         if (KeyGuard.Installed) {
             DllCall("UnhookWindowsHookEx", "Ptr", KeyGuard.Hook)
             KeyGuard.Installed := false
@@ -110,6 +127,15 @@ class KeyGuard {
 
     static IsDown(vk) => (KeyGuard.Active && KeyGuard.Down.Has(vk)) ? 1 : 0
 
+    ; 取一次"陷阱键被按过"的标记（Tick 每轮问一次）。
+    ; 这里**不做动作**：钩子是 Fast 回调，绝不能在里面跑 Mouse.Leave 那种重活。
+    static TakeTrap() {
+        if (!KeyGuard.TrapHit)
+            return false
+        KeyGuard.TrapHit := 0
+        return true
+    }
+
     ; 钩子本体。注意这是 "Fast" 回调：没有新线程，只能做极轻的事
     ; （NumGet / Map 操作）。绝对不能 Sleep / MsgBox / 弹提示。
     static Proc(nCode, wParam, lParam) {
@@ -117,6 +143,25 @@ class KeyGuard {
             return DllCall("CallNextHookEx", "Ptr", 0, "Int", nCode, "UPtr", wParam, "Ptr", lParam)
         vk := NumGet(lParam, 0, "UInt")
         flags := NumGet(lParam, 8, "UInt")
+
+        ; v1.8.8（B2）：陷阱键（鼠标模式的 Esc）优先判，**连注入的也判**。
+        ; · 为什么在注入判断之前：注入的 Esc 正是测试里唯一能造出来的 Esc，
+        ;   放在前面才测得动这条路；鼠标模式里我们自己不发 Esc，所以不冲突。
+        ; · 为什么按下就 return 1：这是"系统分发之前"，前台窗口一个字节都收不到。
+        ;   以前 Esc 走 AHK 热键，热键层要先算"此刻该不该接管"，算不对就原样漏给
+        ;   前台 —— 任务管理器 / PowerToys 速览这类"Esc=关闭"的窗口当成就被关掉。
+        if (KeyGuard.TrapVk && vk = KeyGuard.TrapVk) {
+            if (wParam = 0x101 || wParam = 0x105) {      ; 抬起：也吞，别留孤儿 up
+                KeyGuard.Unmark(vk)
+                return 1
+            }
+            if (!KeyGuard.Down.Has(vk)) {                ; 只记首次按下，自动重复不重复记
+                KeyGuard.Down[vk] := 1
+                KeyGuard.TrapHit += 1
+            }
+            return 1
+        }
+
         ; 0x10 = LLKHF_INJECTED，0x02 = LLKHF_LOWER_IL_INJECTED
         if (flags & 0x12)
             return DllCall("CallNextHookEx", "Ptr", 0, "Int", nCode, "UPtr", wParam, "Ptr", lParam)

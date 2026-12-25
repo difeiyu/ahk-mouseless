@@ -20,7 +20,8 @@ class QuickNote {
     static Declare() {
         if (!Config.Bool("Note", "Enabled", 1))
             return
-        QuickNote.Dir := A_ScriptDir . "\" . Config.Get("Note", "Dir", "notes")
+        rel := Config.Get("Note", "Dir", "notes")
+        QuickNote.Dir := (InStr(rel, ":") || InStr(rel, "\")) ? rel : Paths.Data(rel)
 
         QuickNote.Binds := KB.Bind("note", {}, {
             open: {key: "^!n", desc: "打开速记窗", fn: (*) => QuickNote.Toggle()},

@@ -45,12 +45,3 @@ HotIf()
 > 这是项目"一个键只经 `KB.Bind` 声明一次"规范的**唯一例外**：Gui 内部键不经过 KB，
 > 因为它的作用域是那个 Gui，而不是全局模式。
 
-## 自己跑一遍
-
-```powershell
-D:\AutoHotkey_2.0.26\AutoHotkey64.exe "<live>\test\demo-app.ahk"
-pwsh -NoProfile -File "<live>\test\samples-scenarios.ps1" -Live "<live>"
-```
-
-产物：`test\ahk.log`（demo-app 独立日志）、`test\focuslog.ini`、`test\notes\`,
-截图在 `test\shots\sc-*.png`，断言结果在 `test\samples-scenarios.out`。

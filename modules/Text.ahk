@@ -7,7 +7,7 @@
 ; ============================================================
 
 class Text {
-    static File := A_ScriptDir . "\hotstrings.txt"
+    static File := Paths.ConfigFile("hotstrings.txt")
 
     ; 动作清单：ID、默认触发词、粘贴内容
     static Items := [

@@ -81,16 +81,6 @@ class WindowIdentity {
         return p
     }
 
-    static Forget(pid := 0) {
-        if (pid) {
-            if (WindowIdentity.PidName.Has(pid))
-                WindowIdentity.PidName.Delete(pid)
-            if (WindowIdentity.PidPath.Has(pid))
-                WindowIdentity.PidPath.Delete(pid)
-        }
-    }
-
-
     static Resolve(hwndOrTitle) {
         if (hwndOrTitle = "A")
             return WindowIdentity.Effective()
@@ -158,8 +148,6 @@ class WindowIdentity {
         return p "|" id["class"] "|" id["title"]
     }
 
-    static FromHwnd(hwnd) => WindowIdentity.Of(hwnd)
-
     ; 调试/日志用的一行摘要
     static Text(id) {
         if (!IsObject(id))
@@ -177,7 +165,7 @@ class WindowIdentity {
 ;   explorer=class:CabinetWClass|ExploreWClass
 ; 文件不存在 / 没写这一行 → 用模块自己的默认规则。
 class MatchRules {
-    static FilePath => A_ScriptDir . "\match.ini"
+    static FilePath => Paths.Ini("match")
     static Cache := 0
 
     static All() {

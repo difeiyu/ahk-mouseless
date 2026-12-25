@@ -139,9 +139,7 @@ class VDA {
 
     static Candidates() {
         list := [
-            A_ScriptDir "\VirtualDesktopAccessor.dll",
-            A_ScriptDir "\target\debug\VirtualDesktopAccessor.dll",
-            A_ScriptDir "\target\release\VirtualDesktopAccessor.dll",
+            Paths.Bin("VirtualDesktopAccessor.dll"),
         ]
         la := EnvGet("LOCALAPPDATA")
         if (la != "")

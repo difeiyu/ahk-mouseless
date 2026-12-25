@@ -122,11 +122,6 @@ class Events {
     ; 而且都不支持"exe 且 class"。现在全项目只有 AppMatcher 一份实现。
     static Compile(match) => AppMatcher.Compile(match)
 
-    ; 把含 * 通配的模式变成一条锚定正则（其余字符按字面量）
-    static Glob(p) => AppMatcher.Glob(p)
-
-    static Value(e, field) => AppMatcher.Value(Events.Ident(e), field)
-
     static Test(groups, e) => AppMatcher.Test(groups, Events.Ident(e))
 
     ; 事件对象 → 窗口身份。事件里带 info（WinIdOf 的结果）就直接用，
@@ -268,12 +263,6 @@ class Events {
             Events.Delivering := false
     }
 
-    ; 兼容 v1.5 的调用点（测试里手动泵队列）：把攒着的放完
-    static Drain(*) {
-        if (Events.Inbox.Length && !Events.Delivering)
-            Events.Deliver(Events.Inbox.RemoveAt(1))
-    }
-
     static Dispatch(e) {
         nm := e["event"]
         Events.Count[nm] := (Events.Count.Has(nm) ? Events.Count[nm] : 0) + 1
@@ -291,13 +280,6 @@ class Events {
                 try Util.Log("事件订阅者异常（" nm "）：" err.Message " ［" who "］ @ " err.Stack)
             }
         }
-    }
-
-    ; 自己造一条事件塞进派发链（模块内部想复用分发机制时用）
-    static Queue(e) {
-        if (!e.Has("time"))
-            e["time"] := A_TickCount
-        Events.Deliver(e)
     }
 
     ; ---------- 工具 ----------

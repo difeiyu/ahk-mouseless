@@ -24,7 +24,7 @@ class FocusLog {
         if (!Config.Bool("FocusLog", "Enabled", 1))
             return
         FocusLog.MyPid := DllCall("GetCurrentProcessId", "UInt")
-        FocusLog.File := A_ScriptDir . "\focuslog.ini"
+        FocusLog.File := Paths.Ini("focuslog")
         FocusLog.MinSeconds := Config.Num("FocusLog", "MinSeconds", 1)
         FocusLog.Load()
 

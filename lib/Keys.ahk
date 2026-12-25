@@ -50,7 +50,7 @@ class IniMap {
 }
 
 class Keys {
-    static File := A_ScriptDir . "\keys.ini"
+    static File := Paths.Ini("keys")
     static Data := 0           ; 整份 [Keys] 缓存
 
     static All() {

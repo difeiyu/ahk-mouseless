@@ -147,11 +147,6 @@ class Mouse {
         Mouse.IdleSeconds := Config.Num("Mouse", "IdleSeconds", 30)
         Mouse.SlowKey := Config.Get("Mouse", "SlowKey", "Shift")
         Mouse.ModPause := Mouse.ParseMods(Config.List("Mouse", "ModPause", "Ctrl,Win"))
-        ; v1.8.0：IdleHideSeconds / HideOnLeave 已删除。老配置里留着也无害，
-        ; 这里只是提醒一句，免得有人以为"我配了怎么不起作用"。
-        if (Config.Get("Mouse", "IdleHideSeconds", "0") != "0" || Config.Bool("Mouse", "HideOnLeave", 0))
-            Util.Log("配置提示：IdleHideSeconds / HideOnLeave 已在 v1.8.0 删除"
-                   . "（用 idle.cur 顶替系统光标就是“光标消失”的根因），配置里这两行可以删掉")
         ; v1.4.5：最低层吞键钩子（WH_KEYBOARD_LL）。设 0 就退回"纯热键吞键"，
         ; 万一哪天钩子和别的软件打架，这个是逃生门。
         Mouse.UseGuard := Config.Bool("Mouse", "GuardHook", 1)
@@ -386,8 +381,10 @@ class Mouse {
             Util.Log("警告：进入鼠标模式时皮肤没换上，已还原系统光标（不会留半截光标）")
         ; v1.4.5：进模式就挂最低层吞键钩子（挡"按住/hold 漏原始字母"）
         ; v1.7.0（T3）：吞键总开关关掉时干脆不装钩子（用户明确要"不吞键"）
+        ; v1.8.8（B2）：退出键（Esc）作为陷阱键交给钩子 —— 钩子层直接吞掉、Tick 派发。
+        ; 热键层那条 exit 声明保留作兜底（钩子没装上时才走它）。
         Mouse.Guard := (Mouse.UseGuard && SwallowLog.Master)
-                     ? KeyGuard.Start(Mouse.GuardBlock, Mouse.GuardWatch) : false
+                     ? KeyGuard.Start(Mouse.GuardBlock, Mouse.GuardWatch, Mouse.Key("exit")) : false
         if (Mouse.UseGuard && SwallowLog.Master && !Mouse.Guard)
             Util.Log("警告：KeyGuard 钩子安装失败，退回纯热键吞键（可能漏键）")
         if (!Mouse.Running) {
@@ -477,6 +474,15 @@ class Mouse {
     ; ---------- 每轮 ----------
     static Tick(*) {
         Mouse.TickCount += 1
+        ; v1.8.8（B2）：退出键在钩子层被吞了，这里把它兑现成"退出模式"。
+        ; 放在模式判断**之前**：哪怕模式已经被别处退掉，也要把这个标记吃掉，
+        ; 否则它会留到下一次进模式，一进去就自己退。
+        if (KeyGuard.TakeTrap()) {
+            if (Modes.Current = "mouse")
+                Util.Log("鼠标模式：钩子层接到退出键（陷阱键）→ 退出")
+            Mouse.Leave()
+            return
+        }
         if (Modes.Current != "mouse")
             return
 
@@ -534,7 +540,7 @@ class Mouse {
                     try FileAppend(A_TickCount "`tdt=" dt "`tdir=" dirX "," dirY "`td=" d.X "," d.Y
                                  . "`tcursor=" p.X "," p.Y "`tmode=" Mouse.MoveMode
                                  . "`tdrag=" (DragWin.Active ? 1 : 0) "`n"
-                                 , A_ScriptDir . "\mouse-trace.log", "UTF-8")
+                                 , Paths.Log("mouse-trace.log"), "UTF-8")
                 }
             }
 

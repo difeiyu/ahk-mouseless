@@ -15,7 +15,7 @@
 ;      下次启动看到标记会先 SPI_SETCURSORS 再干活。
 ;   3) 另外给托盘菜单留了"还原系统光标"的手动出口。
 ;
-; v1.8.0 删掉 idle（"隐藏态"）—— 那是一个 7×7 的小圆点（cursors\idle.cur，
+; v1.8.0 删掉 idle（"隐藏态"）—— 那是一个 7×7 的小圆点（assets\cursors\idle.cur，
 ; 实测只有 37/1024 个非零像素，占画面 3.6%），被 SetSystemCursor 顶成**系统**
 ; 箭头和 I 形光标。问题：
 ;   · 它是全局的：装上以后桌面 / 所有程序一起变圆点，不只是鼠标模式那个窗口；
@@ -26,7 +26,7 @@
 ;     （Chromium 的手型等）照常显示 → 同一个窗口里"有的地方消失、有的地方正常"。
 ;   所以"隐藏光标"这件事不再用换系统光标做；main / hold 这两个**看得见**的皮肤
 ;   保留（它们是状态提示，去掉就白做了）。
-;   idle.cur 文件留在 cursors\ 里不再引用（留给以后"自己画一层 topmost 覆盖"用）。
+;   idle.cur 文件留在 assets\cursors\ 里不再引用（留给以后"自己画一层 topmost 覆盖"用）。
 ;
 ; 注意 SetSystemCursor 会接管并销毁传入的句柄（不要自己 DestroyCursor），
 ; 所以每次换都要重新 LoadImage 一份。
@@ -41,7 +41,7 @@ class Indicator {
     ; idle = 透明光标（32×32 全空的 .cur，从 neo 带过来的 idle.cur）：
     ; 静止超时后换上它，鼠标一动立刻换回 main —— 也就是 neo 的
     ; HideCursorAfterSeconds / CursorHideCursorIfEnabled 两个选项。
-    ; hollow / solid = v1.4.4 给 normal / visual 用的空心 / 实心方框（cursors\box_*.cur）。
+    ; hollow / solid = v1.4.4 给 normal / visual 用的空心 / 实心方框（assets\cursors\box_*.cur）。
     static Files := Map("main", "main.cur", "hold", "hold.cur", "text", "text.cur"
                       , "busy", "busy.ani", "cross", "cross.cur"
                       , "resize_tl", "resize_tl.cur", "resize_tr", "resize_tr.cur"
@@ -51,8 +51,8 @@ class Indicator {
     ; "idle" 字面量被识别成"已废弃"，而不是被当成一个不存在的皮肤名。
     static Retired := ["idle"]
 
-    static Dir := A_ScriptDir . "\cursors"
-    static LockFile := A_ScriptDir . "\indicator.lock"
+    static Dir := Paths.Asset("cursors", "")
+    static LockFile := Paths.Log("indicator.lock")
     static Use := true
     static Scope := "arrow"       ; arrow | all
     static Cur := ""              ; "" / "main" / "hold"
@@ -95,7 +95,7 @@ class Indicator {
         if (Indicator.Cur = "" && state != "main")
             return 0
 
-        ; 名字就是 cursors\ 里的文件名（main.cur / hold.cur …）
+        ; 名字就是 assets\cursors\ 里的文件名（main.cur / hold.cur …）
         name := Indicator.Files.Has(state) ? state : "main"
         if (!Indicator.Apply(name)) {
             Indicator.Use := false

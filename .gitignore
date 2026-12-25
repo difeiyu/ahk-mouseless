@@ -2,11 +2,9 @@
 *.log
 ahk.log
 fire.log
-/stats.ini
-/selftest.err
 
-# Rust 构建产物
-/rs/target/
+# Rust 构建产物（两个独立 crate，源码在 native/ 下）
+/native/*/target/
 /dist/
 /build/
 /out/
@@ -24,21 +22,21 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
-# 给下一次开工看的会话上下文（不进仓库）
-/会话上下文.md
-/AHK-v2-踩坑清单.md
-/开发日志.md
-/模块开发手册.md
+# 
+*.md
+!README.md
+
 
 # 运行期状态（每个用户自己生成，不进仓库）
-winstate.ini
-swallow.ini
-match.ini
-/test/*.ini
+/config/stats.ini
+/config/swallow.ini
+/config/winstate.ini
 
 # Python 缓存（pytest）
 .pytest_cache/
 __pycache__/
 *.pyc
 
-/neru-segment-rs-neru-port/
+# 运行期数据（logs/ traces、data/ 用户笔记）
+/logs/
+/data/

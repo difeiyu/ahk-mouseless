@@ -26,7 +26,7 @@
 ; ============================================================
 
 class WinState {
-    static File := A_ScriptDir . "\winstate.ini"
+    static File := Paths.Ini("winstate")
     static Data := 0                  ; section → {Key,Rect,Max,Mode,When}
     static Loaded := false
     static Live := 0                  ; hwnd → 快照（进程内，destroy 时落盘用）
@@ -35,6 +35,7 @@ class WinState {
     static Enabled := true
     static RestoreOn := true
     static AnyWindow := false
+    static Verbose := false          ; [WinState] Verbose=1：把快照/跳过原因写日志（排查"记不住"用）
 
     static Init() {
         if (WinState.Loaded)
@@ -45,6 +46,7 @@ class WinState {
         WinState.Enabled := Config.Bool("WinState", "Enabled", 1)
         WinState.RestoreOn := Config.Bool("WinState", "Restore", 1)
         WinState.AnyWindow := Config.Bool("WinState", "AnyWindow", 0)
+        WinState.Verbose := Config.Bool("WinState", "Verbose", 0)
         WinState.Data := Map()
         if (!FileExist(WinState.File))
             return
@@ -104,16 +106,32 @@ class WinState {
         if (!WinState.Enabled)
             return 0
         h := hwnd ? hwnd : WinExist("A")
-        if (!h || !WinExist("ahk_id " h))
+        if (!h || !WinExist("ahk_id " h)) {
+            if (WinState.Verbose)
+                Util.Log("窗口状态：跳过快照（没有前台窗口 " h "）")
             return 0
+        }
         id := WindowIdentity.Of(h)
         key := WindowIdentity.Key(id)
-        if (!WinState.AnyWindow && !WinState.Used(h, key))
+        if (!WinState.AnyWindow && !WinState.Used(h, key)) {
+            if (WinState.Verbose)
+                Util.Log("窗口状态：跳过快照（这个窗口还没进过模式，" id["name"] "）")
             return 0
-        pos := 0
-        try pos := WinGetPos("ahk_id " h)
-        if (!pos)
+        }
+        ; v1.8.7：这里原来是 `try pos := WinGetPos("ahk_id " h)` —— AHK v2 的 WinGetPos
+        ; **只接受 VarRef 出参**，那种返回值写法会抛 "Parameter #1 requires a VarRef"，
+        ; 被 try 吞掉后 pos 恒为 0 → 快照永远跳过 → winstate.ini 永远是空的，
+        ; 整个"窗口记忆"功能实际上一直是死的（这也是"记不住"的真正原因）。
+        ; 另一个坑：这个 build 里 WinGetPos **没有返回值为真**（实测 `ok := WinGetPos(...)`
+        ; 拿到的是空串，但出参已经填好了），所以只能看出参，不能看返回值。
+        px := 0, py := 0, pw := 0, ph := 0
+        try WinGetPos(&px, &py, &pw, &ph, "ahk_id " h)
+        if (pw <= 0 || ph <= 0) {
+            if (WinState.Verbose)
+                Util.Log("窗口状态：跳过快照（拿不到位置 " h "）")
             return 0
+        }
+        pos := {X: px, Y: py, W: pw, H: ph}
         mm := 0
         try mm := WinGetMinMax("ahk_id " h)
         if (mode = "")
@@ -122,6 +140,8 @@ class WinState {
                                        , X: pos.X, Y: pos.Y, W: pos.W, H: pos.H
                                        , Max: (mm = 1) ? 1 : 0, Mode: mode
                                        , When: FormatTime(, "yyyy-MM-dd HH:mm")}
+        if (WinState.Verbose)
+            Util.Log("窗口状态：快照 " h "（mode=" mode " rect=" pos.X "," pos.Y "," pos.W "x" pos.H "）")
         return 1
     }
 
@@ -153,13 +173,17 @@ class WinState {
         if (!WinState.Enabled)
             return 0
         r := Modes.Root(hwnd)
-        if (!WinState.Live.Has(r))
+        if (!WinState.Live.Has(r)) {
+            if (WinState.Verbose)
+                Util.Log("窗口状态：没有快照可落盘（" hwnd "）")
             return 0
+        }
         s := WinState.Live[r]
         WinState.Live.Delete(r)
         sec := WinState.Section(s.Key)
         WinState.Data[sec] := {Key: s.Key, Rect: s.X "," s.Y "," s.W "," s.H
                              , Max: s.Max, Mode: s.Mode, When: s.When}
+        Util.Log("窗口状态落盘 " hwnd "（mode=" s.Mode " rect=" s.X "," s.Y "," s.W "," s.H "）")
         WinState.Save()
         return 1
     }
@@ -225,9 +249,14 @@ class WinState {
         Events.Bind("destroy", "*", WinStateDestroyHook)
         Events.Bind("minimize", "*", WinStateSnapshotHook)
         Events.Bind("restore", "*", WinStateSnapshotHook)
-        ; 模式进出时也快照一次：用户往往"进 normal 改完就关"，那时位置才是最终的
-        Modes.On("*").Enter((ctx) => WinState.Snapshot(0, ""))
-        Modes.On("*").Leave((ctx) => WinState.Snapshot(0, ""))
+        ; 模式进出时也快照一次：用户往往"进 normal 改完就关"，那时位置才是最终的。
+        ; 只在 **Enter** 上挂：Modes.To 是先派发旧模式 leave、再改 Current、最后派发
+        ; 新模式 enter。挂在 Leave 上，快照里的 Mode 永远是"刚离开的那个模式"
+        ; （在鼠标模式里按 Esc 会记成 mouse），窗口一关一开又被恢复成 mouse —— B1 就长这样。
+        ; 挂在 Enter 上，记到的是"切换之后"的真实状态（Esc 之后就是 base）。
+        ; A1：快照里有 WinGetPos / WinGetMinMax / 身份查询，不在模式切换同步段里做，
+        ; 走异步槽延后执行；同槽只留最新一条，旧代次任务由 Async 丢弃。
+        Modes.On("*").Enter((ctx) => Async.Post(() => WinState.Snapshot(0, ""), "winstate.snap"))
         Util.Log("窗口状态：已启用（" WinState.File "）")
     }
 
