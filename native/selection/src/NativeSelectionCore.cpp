@@ -156,7 +156,7 @@ bool moveHorizontalNative(bool right) {
         g_error = L"无法安全读取编辑控件文本长度";
         return false;
     }
-    std::wstring text(static_cast<size_t>(length) + 1, L'\\0');
+    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
     const int copied = GetWindowTextW(g.hwnd, text.data(), length + 1);
     if (copied < 0) {
         g_error = L"无法读取编辑控件文本";
@@ -172,8 +172,8 @@ bool moveHorizontalNative(bool right) {
     if (right) {
         if (static_cast<size_t>(target) < text.size()) {
             const wchar_t current = text[static_cast<size_t>(target)];
-            if (current == L'\\r' && static_cast<size_t>(target + 1) < text.size() &&
-                text[static_cast<size_t>(target + 1)] == L'\\n') {
+            if (current == L'\r' && static_cast<size_t>(target + 1) < text.size() &&
+                text[static_cast<size_t>(target + 1)] == L'\n') {
                 target += 2;
             } else if (current >= 0xD800 && current <= 0xDBFF &&
                 static_cast<size_t>(target + 1) < text.size() &&
@@ -186,8 +186,8 @@ bool moveHorizontalNative(bool right) {
         }
     } else if (target > 0) {
         const wchar_t previous = text[static_cast<size_t>(target - 1)];
-        if (previous == L'\\n' && target >= 2 &&
-            text[static_cast<size_t>(target - 2)] == L'\\r') {
+        if (previous == L'\n' && target >= 2 &&
+            text[static_cast<size_t>(target - 2)] == L'\r') {
             target -= 2;
         } else if (previous >= 0xDC00 && previous <= 0xDFFF && target >= 2 &&
             text[static_cast<size_t>(target - 2)] >= 0xD800 &&
