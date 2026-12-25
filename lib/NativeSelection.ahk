@@ -1,11 +1,8 @@
 ; ============================================================
-; lib/NativeSelection.ahk
-; Native Visual selection for standard Win32 Edit controls.
-;
-; Scope: classic EDIT controls only. RichEdit, browser editors and
-; owner-drawn controls are intentionally rejected.
-; Text is snapshotted once on Begin(); navigation uses that snapshot
-; and emits EM_SETSEL only. No Send("+...") and no per-key Sleep.
+; NativeSelection facade.
+; Visual execution is delegated to the C++ NativeSelectionCore DLL.
+; UIA/IA2 legacy providers below remain diagnostic-only and are not
+; selected by this facade.
 ; ============================================================
 
 class NativeSelection {
@@ -13,79 +10,95 @@ class NativeSelection {
     static Hwnd := 0
     static Text := ""
     static Length := 0
-    static Lines := []             ; {start, end}; offsets are UTF-16 units
+    static Lines := []
     static Anchor := 0
     static Cursor := 0
     static PreferredColumn := -1
     static SnapshotLength := 0
     static Error := ""
+    static Provider := 0
+    static ProviderName := ""
+    static LastProbe := []
+    static CoreModule := 0
+    static CoreFns := Map()
 
-    static WM_GETTEXT := 0x000D
-    static WM_GETTEXTLENGTH := 0x000E
-    static EM_SETSEL := 0x00B1
-    static EM_SCROLLCARET := 0x00B7
-    static WM_COPY := 0x0301
-    static WM_CUT := 0x0300
-    static SMTO_ABORTIFHUNG := 0x0002
+    static LoadCore() {
+        if NativeSelection.CoreModule
+            return true
+        roots := [A_ScriptDir, A_ScriptDir "\..", A_ScriptDir "\..\.."]
+        paths := [EnvGet("NATIVE_SELECTION_CORE")]
+        for root in roots {
+            paths.Push(root "\native\selection\bin\NativeSelectionCore.dll")
+            paths.Push(root "\build\native-selection\Release\NativeSelectionCore.dll")
+            paths.Push(root "\build\native-selection\NativeSelectionCore.dll")
+        }
+        for path in paths {
+            if (path = "" || !FileExist(path))
+                continue
+            module := DllCall("LoadLibraryW", "Str", path, "Ptr")
+            if !module
+                continue
+            names := ["NS_Initialize", "NS_Begin", "NS_Move", "NS_SelectLine",
+                "NS_Collapse", "NS_Copy", "NS_Cut", "NS_End", "NS_IsActive"]
+            functions := Map()
+            valid := true
+            for name in names {
+                address := DllCall("GetProcAddress", "Ptr", module, "AStr", name, "Ptr")
+                if !address {
+                    valid := false
+                    break
+                }
+                functions[name] := address
+            }
+            if !valid {
+                DllCall("FreeLibrary", "Ptr", module)
+                continue
+            }
+            NativeSelection.CoreModule := module
+            NativeSelection.CoreFns := functions
+            return true
+        }
+        NativeSelection.Error := "找不到 NativeSelectionCore.dll。请先构建 native/selection 工程；"
+            . "默认位置：native/selection/bin/NativeSelectionCore.dll"
+        return false
+    }
+
+    static ReadCoreError(buffer) => StrGet(buffer, "UTF-16")
 
     static Begin() {
         NativeSelection.End()
-        hwnd := NativeSelection.FocusedWindow()
-        if (!hwnd) {
-            NativeSelection.Error := "未找到前台焦点控件"
+        NativeSelection.Error := ""
+        if !NativeSelection.LoadCore()
+            return false
+        errorBuffer := Buffer(1024, 0)
+        if !DllCall(NativeSelection.CoreFns["NS_Initialize"],
+            "Ptr", errorBuffer.Ptr, "Int", 512, "Int") {
+            NativeSelection.Error := NativeSelection.ReadCoreError(errorBuffer)
             return false
         }
-        cls := NativeSelection.ClassName(hwnd)
-        if (cls != "Edit") {
-            NativeSelection.Error := "当前控件不是标准 Win32 Edit（检测到 " cls "）"
+        providerBuffer := Buffer(512, 0)
+        errorBuffer := Buffer(1024, 0)
+        if !DllCall(NativeSelection.CoreFns["NS_Begin"],
+            "Ptr", providerBuffer.Ptr, "Int", 256,
+            "Ptr", errorBuffer.Ptr, "Int", 512, "Int") {
+            NativeSelection.Error := NativeSelection.ReadCoreError(errorBuffer)
+            if (NativeSelection.Error = "")
+                NativeSelection.Error := "NativeSelectionCore 初始化 Visual 会话失败"
             return false
         }
-
-        len := NativeSelection.Send(hwnd, NativeSelection.WM_GETTEXTLENGTH, 0, 0)
-        if (len < 0 || len > 1000000) {
-            NativeSelection.Error := "控件文本长度异常或读取失败"
-            return false
-        }
-
-        ; WM_GETTEXT 属于系统封送消息；缓冲区由系统复制到目标进程。
-        buf := Buffer((len + 2) * 2, 0)
-        ok := false
-        NativeSelection.Send(hwnd, NativeSelection.WM_GETTEXT, len + 1, buf.Ptr, &ok)
-        if (!ok) {
-            NativeSelection.Error := "读取 Edit 文本失败"
-            return false
-        }
-        txt := StrGet(buf, "UTF-16")
-        actualLen := StrLen(txt)
-
-        ; EM_GETSEL (0x00B0) 位于 WM_USER 以下，系统消息封送会处理
-        ; 这两个 DWORD 输出指针，因此这里传本进程 Buffer 指针即可。
-        pair := Buffer(8, 0)
-        if (!NativeSelection.SendOK(hwnd, 0x00B0, pair.Ptr, pair.Ptr + 4)) {
-            NativeSelection.Error := "读取当前选区失败"
-            return false
-        }
-        a := NumGet(pair, 0, "uint")
-        c := NumGet(pair, 4, "uint")
-        if (a != c) {
-            NativeSelection.Error := "进入 Visual 前请先取消控件中已有的文本选区"
-            return false
-        }
-
-        NativeSelection.Hwnd := hwnd
-        NativeSelection.Text := txt
-        NativeSelection.Length := actualLen
-        NativeSelection.SnapshotLength := len
-        NativeSelection.Anchor := Min(a, actualLen)
-        NativeSelection.Cursor := Min(c, actualLen)
-        NativeSelection.PreferredColumn := -1
-        NativeSelection.BuildLines()
+        NativeSelection.ProviderName := StrGet(providerBuffer, "UTF-16")
+        NativeSelection.Hwnd := NSFocus.Capture().hwnd
+        NativeSelection.Provider := "NativeCore"
         NativeSelection.Active := true
         NativeSelection.Error := ""
         return true
     }
 
     static End() {
+        if (NativeSelection.Active && NativeSelection.CoreModule)
+            DllCall(NativeSelection.CoreFns["NS_End"])
+        NativeSelection.Provider := 0
+        NativeSelection.ProviderName := ""
         NativeSelection.Active := false
         NativeSelection.Hwnd := 0
         NativeSelection.Text := ""
@@ -94,93 +107,56 @@ class NativeSelection {
         NativeSelection.Anchor := 0
         NativeSelection.Cursor := 0
         NativeSelection.PreferredColumn := -1
+        NativeSelection.SnapshotLength := 0
     }
 
-    static FocusedWindow() {
-        fg := DllCall("GetForegroundWindow", "ptr")
-        if (!fg)
-            return 0
-        tid := DllCall("GetWindowThreadProcessId", "ptr", fg, "ptr", 0, "uint")
-        ; GUITHREADINFO: cbSize, flags, hwndActive, hwndFocus, ...
-        gi := Buffer(A_PtrSize = 8 ? 72 : 48, 0)
-        NumPut("uint", gi.Size, gi, 0)
-        if (!DllCall("GetGUIThreadInfo", "uint", tid, "ptr", gi.Ptr, "int"))
-            return 0
-        focus := NumGet(gi, A_PtrSize = 8 ? 16 : 12, "ptr")
-        return focus
-    }
-
-    static ClassName(hwnd) {
-        b := Buffer(512, 0)
-        n := DllCall("GetClassNameW", "ptr", hwnd, "ptr", b.Ptr, "int", 255, "int")
-        return n ? StrGet(b, n, "UTF-16") : ""
-    }
-
-    static SendOK(hwnd, msg, wp := 0, lp := 0) {
-        result := 0
-        return DllCall("SendMessageTimeoutW", "ptr", hwnd, "uint", msg, "uptr", wp, "ptr", lp
-                     , "uint", NativeSelection.SMTO_ABORTIFHUNG, "uint", 120
-                     , "ptr*", &result, "ptr") != 0
-    }
-
-    static Send(hwnd, msg, wp := 0, lp := 0, &ok := unset) {
-        result := 0
-        sent := DllCall("SendMessageTimeoutW", "ptr", hwnd, "uint", msg, "uptr", wp, "ptr", lp
-                      , "uint", NativeSelection.SMTO_ABORTIFHUNG, "uint", 120
-                      , "ptr*", &result, "ptr")
-        if (IsSet(ok))
-            ok := sent != 0
-        return sent ? result : 0
-    }
-
-    static BuildLines() {
-        NativeSelection.Lines := []
-        start := 0
-        i := 1
-        while (i <= NativeSelection.Length) {
-            ch := SubStr(NativeSelection.Text, i, 1)
-            if (ch = "`r" || ch = "`n") {
-                NativeSelection.Lines.Push({start: start, end: i - 1})
-                if (ch = "`r" && SubStr(NativeSelection.Text, i + 1, 1) = "`n")
-                    i += 1
-                start := i
-            }
-            i += 1
+    static Invoke(command) {
+        if (!NativeSelection.Active || !NativeSelection.CoreModule) {
+            NativeSelection.Error := "NativeSelectionCore Visual 会话未启动"
+            return false
         }
-        NativeSelection.Lines.Push({start: start, end: NativeSelection.Length})
-    }
-
-    static LineAt(pos) {
-        lo := 1, hi := NativeSelection.Lines.Length
-        while (lo < hi) {
-            mid := (lo + hi + 1) // 2
-            if (NativeSelection.Lines[mid].start <= pos)
-                lo := mid
-            else
-                hi := mid - 1
+        errorBuffer := Buffer(1024, 0)
+        if !DllCall(NativeSelection.CoreFns[command],
+            "Ptr", errorBuffer.Ptr, "Int", 512, "Int") {
+            NativeSelection.Error := NativeSelection.ReadCoreError(errorBuffer)
+            if (NativeSelection.Error = "")
+                NativeSelection.Error := command " 执行失败"
+            return false
         }
-        return lo
-    }
-
-    static Apply() {
-        if (!NativeSelection.Active || !WinExist("ahk_id " NativeSelection.Hwnd))
-            return NativeSelection.Fail("目标控件已失效")
-        if (DllCall("GetForegroundWindow", "ptr") = 0)
-            return NativeSelection.Fail("前台窗口已失效")
-        ; Focus may move to a child/control. Do not write to a stale target.
-        if (NativeSelection.FocusedWindow() != NativeSelection.Hwnd)
-            return NativeSelection.Fail("焦点已离开 Visual 目标控件")
-        ; O(1) 的长度校验，不重读全文；可捕获大多数外部插入/删除。
-        ; 同长度文本替换无法仅靠长度检测，Provider 不允许继续处理已知失效快照。
-        currentLen := NativeSelection.Send(NativeSelection.Hwnd, NativeSelection.WM_GETTEXTLENGTH)
-        if (currentLen != NativeSelection.SnapshotLength)
-            return NativeSelection.Fail("Visual 期间文本长度发生变化，缓存快照已失效")
-        if (!NativeSelection.SendOK(NativeSelection.Hwnd, NativeSelection.EM_SETSEL
-                                  , NativeSelection.Anchor, NativeSelection.Cursor))
-            return NativeSelection.Fail("设置原生选区失败")
-        NativeSelection.Send(NativeSelection.Hwnd, NativeSelection.EM_SCROLLCARET)
+        NativeSelection.Error := ""
         return true
     }
+
+    static Move(spec) {
+        if (!NativeSelection.Active || !NativeSelection.CoreModule) {
+            NativeSelection.Error := "NativeSelectionCore Visual 会话未启动"
+            return false
+        }
+        commands := Map(
+            "{Left}", 1, "{Right}", 2, "{Up}", 3, "{Down}", 4,
+            "{Home}", 5, "{End}", 6, "^{Left}", 7, "^{Right}", 8,
+            "^{Right}+{Left}", 9
+        )
+        if !commands.Has(spec) {
+            NativeSelection.Error := "Native Core 不支持的 Visual 移动：" spec
+            return false
+        }
+        errorBuffer := Buffer(1024, 0)
+        if !DllCall(NativeSelection.CoreFns["NS_Move"],
+            "Int", commands[spec], "Ptr", errorBuffer.Ptr, "Int", 512, "Int") {
+            NativeSelection.Error := NativeSelection.ReadCoreError(errorBuffer)
+            if (NativeSelection.Error = "")
+                NativeSelection.Error := "Native Core 移动失败：" spec
+            return false
+        }
+        NativeSelection.Error := ""
+        return true
+    }
+
+    static SelectLine() => NativeSelection.Invoke("NS_SelectLine")
+    static Collapse() => NativeSelection.Invoke("NS_Collapse")
+    static Copy() => NativeSelection.Invoke("NS_Copy")
+    static Cut() => NativeSelection.Invoke("NS_Cut")
 
     static Fail(msg) {
         NativeSelection.Error := msg
@@ -188,105 +164,72 @@ class NativeSelection {
         return false
     }
 
-    static Move(spec) {
-        if (!NativeSelection.Active)
-            return false
-        old := NativeSelection.Cursor
-        lineNo := NativeSelection.LineAt(old)
-        line := NativeSelection.Lines[lineNo]
-        col := old - line.start
-        switch spec {
-            case "{Left}":
-                NativeSelection.Cursor := Max(0, old - 1)
-                NativeSelection.PreferredColumn := -1
-            case "{Right}":
-                NativeSelection.Cursor := Min(NativeSelection.Length, old + 1)
-                NativeSelection.PreferredColumn := -1
-            case "{Up}", "{Down}":
-                if (NativeSelection.PreferredColumn < 0)
-                    NativeSelection.PreferredColumn := col
-                target := lineNo + (spec = "{Down}" ? 1 : -1)
-                if (target >= 1 && target <= NativeSelection.Lines.Length) {
-                    ln := NativeSelection.Lines[target]
-                    NativeSelection.Cursor := Min(ln.end, ln.start + NativeSelection.PreferredColumn)
-                }
-            case "{Home}":
-                NativeSelection.Cursor := line.start
-                NativeSelection.PreferredColumn := -1
-            case "{End}":
-                NativeSelection.Cursor := line.end
-                NativeSelection.PreferredColumn := -1
-            case "^{Right}":
-                NativeSelection.Cursor := NativeSelection.WordRight(old)
-                NativeSelection.PreferredColumn := -1
-            case "^{Left}":
-                NativeSelection.Cursor := NativeSelection.WordLeft(old)
-                NativeSelection.PreferredColumn := -1
-            case "^{Right}+{Left}":
-                NativeSelection.Cursor := Max(0, NativeSelection.WordRight(old) - 1)
-                NativeSelection.PreferredColumn := -1
-            default:
-                return NativeSelection.Fail("不支持的 Visual 移动：" spec)
-        }
-        return NativeSelection.Apply()
+    static ProbeAll(allowWrite := false) {
+        ; The compatibility probe intentionally does not fall back to the
+        ; legacy UIA driver. Runtime selection is performed by Native Core.
+        target := NSFocus.Capture()
+        result := NativeSelection.EmptyResult("NativeSelectionCore", "")
+        result.detected := NativeSelection.LoadCore()
+        result.detail := result.detected
+            ? "Native Core DLL 已加载；具体 Provider 在 Begin 时按焦点控件探测"
+            : NativeSelection.Error
+        NativeSelection.LastProbe := [result]
+        return NativeSelection.LastProbe
     }
 
-    static IsWordChar(ch) {
-        return ch != "" && RegExMatch(ch, "[\p{L}\p{N}_]")
+    static EmptyResult(name, detail) {
+        return {name:name, detected:false, read_text:false, read_selection:false,
+            set_selection:false, verify_selection:false, runtime_ready:false,
+            drive_ready:false, detail:detail}
     }
 
-    static WordRight(pos) {
-        s := NativeSelection.Text
-        n := NativeSelection.Length
-        p := pos + 1
-        ; 若光标位于词内，先越过当前词；再跳过空白/标点到下一词首。
-        if (p <= n && NativeSelection.IsWordChar(SubStr(s, p, 1))) {
-            while (p <= n && NativeSelection.IsWordChar(SubStr(s, p, 1)))
-                p += 1
-        }
-        while (p <= n && !NativeSelection.IsWordChar(SubStr(s, p, 1)))
-            p += 1
-        return p - 1
+    static BestFailure(results) {
+        return results.Length ? results[1].detail : "Native Core 不可用"
     }
 
-    static WordLeft(pos) {
-        s := NativeSelection.Text
-        p := pos
-        while (p > 0 && !NativeSelection.IsWordChar(SubStr(s, p, 1)))
-            p -= 1
-        while (p > 0 && NativeSelection.IsWordChar(SubStr(s, p, 1)))
-            p -= 1
-        return p
+    static ProbeReport() {
+        target := NSFocus.Capture()
+        loaded := NativeSelection.LoadCore()
+        nl := Chr(13) Chr(10)
+        report := "NativeSelection Native Core Probe" nl
+        report .= "DLL loaded: " (loaded ? "PASS" : "FAIL") nl
+        report .= "Foreground HWND: " Format("0x{:X}", target.foreground) nl
+        report .= "Focus HWND: " Format("0x{:X}", target.hwnd) nl
+        report .= "Process: " target.process_name " (PID " target.pid ")" nl
+        report .= "Class: " target.class_name nl
+        report .= "Runtime provider is selected by NS_Begin."
+        return report
     }
 
-    static SelectLine() {
-        if (!NativeSelection.Active)
-            return false
-        line := NativeSelection.Lines[NativeSelection.LineAt(NativeSelection.Cursor)]
-        NativeSelection.Anchor := line.start
-        NativeSelection.Cursor := line.end
-        NativeSelection.PreferredColumn := -1
-        return NativeSelection.Apply()
-    }
-
-    static Collapse() {
-        if (!NativeSelection.Active)
-            return false
-        ; Collapse at the active end, not inferred from Vim.Dir.
-        NativeSelection.Anchor := NativeSelection.Cursor
-        return NativeSelection.Apply()
-    }
-
-    static Copy() {
-        if (!NativeSelection.Active)
-            return false
-        return NativeSelection.SendOK(NativeSelection.Hwnd, NativeSelection.WM_COPY)
-    }
-
-    static Cut() {
-        if (!NativeSelection.Active)
-            return false
-        return NativeSelection.SendOK(NativeSelection.Hwnd, NativeSelection.WM_CUT)
-    }
+    static YesNo(value) => value ? "PASS" : "FAIL"
 }
 
+class NSFocus {
+    static Capture() {
+        fg := DllCall("GetForegroundWindow", "ptr")
+        hwnd := 0, pid := 0
+        if fg {
+            tid := DllCall("GetWindowThreadProcessId", "ptr", fg, "uint*", &fgPid := 0, "uint")
+            pid := fgPid
+            gi := Buffer(A_PtrSize = 8 ? 72 : 48, 0)
+            NumPut("uint", gi.Size, gi, 0)
+            if DllCall("GetGUIThreadInfo", "uint", tid, "ptr", gi.Ptr, "int")
+                hwnd := NumGet(gi, A_PtrSize = 8 ? 16 : 12, "ptr")
+        }
+        if !hwnd
+            hwnd := fg
+        cls := hwnd ? NSFocus.ClassName(hwnd) : ""
+        processName := "", title := ""
+        if fg {
+            try processName := WinGetProcessName("ahk_id " fg)
+            try title := WinGetTitle("ahk_id " fg)
+        }
+        return {foreground:fg, hwnd:hwnd, pid:pid, process_name:processName, class_name:cls, title:title}
+    }
+
+    static ClassName(hwnd) {
+        buf := Buffer(512, 0)
+        n := DllCall("GetClassNameW", "ptr", hwnd, "ptr", buf.Ptr, "int", 255, "int")
+        return n ? StrGet(buf,n,"UTF-16") : ""
+    }
+}

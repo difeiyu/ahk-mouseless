@@ -1,8 +1,8 @@
 ; ============================================================
 ; modules/Vim.ahk —— normal / visual 两个模式
 ;
-; Visual 选区完全由 NativeSelection 驱动：不再使用 Send("+" spec)、
-; 不再依赖 SelPre / Vim.Dir。当前 Provider 仅支持标准 Win32 Edit。
+; Visual 选区通过 NativeSelection Facade 驱动；实际移动由 C++ NativeSelectionCore 执行。
+; Vim 不直接依赖 Win32 / UIA / IA2 等底层接口。
 ; normal 模式保留原有 Send 导航和编辑行为。
 ; ============================================================
 
@@ -134,11 +134,13 @@ class Vim {
     static BeginVisual(*) {
         Modes.Enter("visual")
         Vim.ShowBar("visual")
-        Util.Log("进入 visual 模式（NativeSelection）")
+        Util.Log("进入 visual 模式（Provider: " NativeSelection.ProviderName "）")
         Util.Tip("visual：hjkl 移动 / H L 行首行尾 / y 复制 / x 剪切 / Esc 取消", 1600)
     }
 
     static Sel(spec) {
+        ; Native Core issues Shift+navigation to the target control. The control
+        ; itself maintains the anchor, active end, line wrapping and Unicode movement.
         if (!NativeSelection.Move(spec)) {
             err := NativeSelection.Error
             NativeSelection.End()
@@ -211,10 +213,15 @@ class Vim {
 
     static VisualYank(*) {
         if (!NativeSelection.Copy()) {
-            Util.Tip("复制选区失败", 2000)
+            Util.Tip("复制选区失败：" NativeSelection.Error, 2500)
             return
         }
-        NativeSelection.Collapse()
+        if !NativeSelection.Collapse() {
+            err := NativeSelection.Error
+            Vim.LeaveVisual()
+            Util.Tip("复制成功，但折叠选区失败：" err, 3000)
+            return
+        }
         Vim.LeaveVisual()
     }
 
@@ -227,7 +234,12 @@ class Vim {
     }
 
     static VisualEsc(*) {
-        NativeSelection.Collapse()
+        if !NativeSelection.Collapse() {
+            err := NativeSelection.Error
+            Vim.LeaveVisual()
+            Util.Tip("折叠选区失败：" err, 3000)
+            return
+        }
         Vim.LeaveVisual()
     }
 }
