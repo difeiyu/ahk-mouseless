@@ -14,45 +14,61 @@ The DLL is emitted to `native/selection/bin/NativeSelectionCore.dll`.
 The AutoHotkey facade loads this path automatically. You can also set
 `NATIVE_SELECTION_CORE` to an explicit DLL path.
 
-## Current providers
+## Providers
 
-- **Win32 Edit** and **Win32 RichEdit**: read the selection with
-  `EM_GETSEL(0, 0)` and decode its packed return value. This avoids passing
-  caller-process output pointers to another process. The packed form is limited
-  to offsets up to 65,535; larger offsets are rejected explicitly.
-- Both providers use the control's native Shift+navigation behavior for
-  movement, and ordinary Left/Right for collapsing to the verified active end.
-  Each injected chord is submitted as one ordered `SendInput` batch, not as
-  separate key-down and key-up calls. Before a move, the core captures the
-  current native range; if verification fails after starting from a collapsed
-  caret, it attempts to restore that caret with `EM_SETSEL`.
-- **Keyboard.Native**: fallback only when the focused HWND owns a verifiable
-  native caret. It cannot independently read arbitrary text or recover the
-  direction of a pre-existing selection.
+- **Win32 Edit**: reads the native range with packed `EM_GETSEL` and uses
+  native Shift+navigation for movement. Packed offsets above 65,535 are
+  rejected. A failed first movement is rolled back with `EM_SETSEL`.
+- **Win32 RichEdit**: reads and writes `CHARRANGE` through
+  `EM_EXGETSEL` / `EM_EXSETSEL`. Because these are application-defined
+  messages carrying a pointer, the core allocates the structure in the target
+  process and copies it with `ReadProcessMemory` / `WriteProcessMemory`.
+  This removes the 16-bit packed-offset limit of `EM_GETSEL`.
+- **Chromium keyboard provider**: recognizes the focused
+  `Chrome_RenderWidgetHostHWND` renderer and drives the focused editor using
+  native Shift+navigation and Ctrl+C/X. This covers ordinary Chromium/Edge
+  `input`, `textarea` and `contenteditable` editing surfaces when the
+  renderer receives standard keyboard input. Chromium does not expose a
+  dependable Win32 caret HWND for each DOM editor, so this provider cannot
+  read or independently verify DOM selection endpoints. It is a keyboard
+  provider, **not** a DOM Selection API provider.
+- **Generic keyboard provider**: fallback only when the focused HWND owns a
+  verifiable native caret. It cannot independently read arbitrary text or
+  recover the direction of a pre-existing selection.
 
-`EM_GETSEL` reports range geometry, not anchor/active direction. At Visual
-startup, the core probes direction with a temporary native Shift+Arrow step,
-infers contraction versus expansion, reverses that step, and verifies that
-the original range was restored. If direction cannot be determined or
-restored, startup fails instead of guessing.
+## Selection direction and movement
 
-Native keyboard movement delegates grapheme/line/word navigation to the
-application instead of reconstructing it from a stale external text snapshot.
-This also avoids cross-process pointer buffers and cross-bitness restrictions.
+For Edit and RichEdit, range APIs report geometry but not necessarily the
+active-end direction. At Visual startup, the core probes direction with a
+temporary native Shift+Arrow step, infers contraction versus expansion,
+reverses that step, and verifies restoration. If it cannot determine or
+restore the direction, startup fails instead of guessing.
+
+Movement is delegated to the control's native keyboard behavior. This retains
+application-specific grapheme, line-wrap and word-navigation semantics, but
+still depends on the target application processing injected keyboard input.
+The current implementation uses an ordered `SendInput` batch and a short
+scheduling yield; that is not a formal target-thread completion barrier.
 
 ## AutoHotkey integration
 
-`lib/NativeSelection.ahk` is the Visual-facing facade. `modules/Vim.ahk` uses
-only `NativeSelection.Begin/Move/SelectLine/Copy/Cut/Collapse/End`; the legacy
-UIA TextPattern selection providers are no longer part of the runtime path.
+`lib/NativeSelection.ahk` is the Visual-facing facade. `modules/Vim.ahk`
+uses only `NativeSelection.Begin/Move/SelectLine/Copy/Cut/Collapse/End`.
+The legacy UIA TextPattern selection providers are not part of the runtime path.
 
 ## Limitations
 
-Browser/DOM Selection and Native Messaging are not implemented in this stage.
-Unknown controls are accepted only when Windows exposes a native caret for the
-focused HWND. UIPI, elevated processes, protected controls and custom keyboard
-handling can prevent operation. The generic Keyboard provider cannot verify an
-existing selection's direction before the first movement.
+- The Chromium provider is keyboard-driven. It does not use a browser
+  extension, DOM Selection API, or Native Messaging. It cannot verify
+  selection endpoints, and it cannot reliably collapse a pre-existing
+  selection before the first Visual movement.
+- Chromium embedded WebViews, Electron apps, browser chrome, protected pages,
+  cross-origin frames with unusual focus routing, and custom editors may not
+  expose the expected renderer HWND or standard keyboard behavior.
+- Edit controls using packed `EM_GETSEL` cannot address offsets above 65,535.
+- UIPI, elevated processes, protected controls and custom keyboard handling
+  can prevent operation.
 
-Build success is not runtime compatibility proof. Validate on real Edit,
-RichEdit and target applications before enabling this as a default path.
+A successful CI build is not runtime compatibility proof. The provider changes
+must be exercised on real Notepad Edit/RichEdit controls and Chromium/Edge
+editable elements before being treated as fully validated.
