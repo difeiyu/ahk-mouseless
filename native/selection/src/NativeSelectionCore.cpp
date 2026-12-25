@@ -7,6 +7,8 @@ namespace {
 constexpr UINT kTimeoutMs = 700;
 constexpr UINT kEmGetSel = 0x00B0;
 constexpr UINT kEmSetSel = 0x00B1;
+constexpr UINT kEmExGetSel = 0x0434; // EM_EXGETSEL
+constexpr UINT kEmExSetSel = 0x0437; // EM_EXSETSEL
 
 enum class Provider { None, Edit, RichEdit, Keyboard, ChromiumKeyboard };
 struct Session {
@@ -66,6 +68,39 @@ bool readSelection(LONG& start, LONG& end) {
         g_error = L"Keyboard Provider 不提供可读取的选区坐标";
         return false;
     }
+    if (g.provider == Provider::RichEdit) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(g.hwnd, &pid);
+        HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ |
+            PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        if (!process) {
+            g_error = L"无法打开 RichEdit 进程以读取 EM_EXGETSEL";
+            return false;
+        }
+        auto* remote = static_cast<CharRange*>(VirtualAllocEx(process, nullptr,
+            sizeof(CharRange), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!remote) {
+            CloseHandle(process);
+            g_error = L"无法为 RichEdit 选区结构分配远程缓冲区";
+            return false;
+        }
+        LRESULT ignored = 0;
+        const bool sent = send(g.hwnd, kEmExGetSel, 0,
+            reinterpret_cast<LPARAM>(remote), &ignored);
+        CharRange range{};
+        SIZE_T bytes = 0;
+        const bool read = sent && ReadProcessMemory(process, remote, &range,
+            sizeof(range), &bytes) && bytes == sizeof(range);
+        VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        CloseHandle(process);
+        if (!read) {
+            g_error = L"EM_EXGETSEL 超时或远程 CHARRANGE 读取失败";
+            return false;
+        }
+        start = range.minimum;
+        end = range.maximum;
+        return true;
+    }
     // Do not pass caller-process pointers through EM_GETSEL to another
     // process. The fact that EM_GETSEL is a system message does not make
     // arbitrary output pointers safe across process boundaries (or bitness).
@@ -84,6 +119,35 @@ bool readSelection(LONG& start, LONG& end) {
     start = static_cast<LONG>(LOWORD(value));
     end = static_cast<LONG>(HIWORD(value));
     return true;
+}
+bool setSelection(LONG start, LONG end) {
+    if (g.provider == Provider::Edit) {
+        return send(g.hwnd, kEmSetSel, static_cast<WPARAM>(start),
+            static_cast<LPARAM>(end));
+    }
+    if (g.provider == Provider::RichEdit) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(g.hwnd, &pid);
+        HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ |
+            PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        if (!process) { g_error = L"无法打开 RichEdit 进程以设置 EM_EXSETSEL"; return false; }
+        auto* remote = static_cast<CharRange*>(VirtualAllocEx(process, nullptr,
+            sizeof(CharRange), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!remote) { CloseHandle(process); g_error = L"无法为 RichEdit 选区分配远程缓冲区"; return false; }
+        const CharRange range{start, end};
+        SIZE_T bytes = 0;
+        const bool written = WriteProcessMemory(process, remote, &range,
+            sizeof(range), &bytes) && bytes == sizeof(range);
+        LRESULT ignored = 0;
+        const bool sent = written && send(g.hwnd, kEmExSetSel, 0,
+            reinterpret_cast<LPARAM>(remote), &ignored);
+        VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+        CloseHandle(process);
+        if (!sent) { g_error = L"EM_EXSETSEL 超时或远程 CHARRANGE 写入失败"; return false; }
+        return true;
+    }
+    g_error = L"当前 Provider 不支持原生设置选区";
+    return false;
 }
 bool sameFocus() {
     HWND foreground{};
@@ -349,8 +413,7 @@ int __stdcall NS_Move(int command, wchar_t* error, int capacity) {
             // A failed first movement must not leave the user's caret displaced.
             // Roll back only when the pre-move state was a collapsed caret; do
             // not rewrite a pre-existing selection whose direction may matter.
-            const bool sent = send(g.hwnd, kEmSetSel,
-                static_cast<WPARAM>(beforeStart), static_cast<LPARAM>(beforeEnd));
+            const bool sent = setSelection(beforeStart, beforeEnd);
             LONG restoredStart = -1, restoredEnd = -1;
             if (sent && readSelection(restoredStart, restoredEnd) &&
                 restoredStart == beforeStart && restoredEnd == beforeEnd) {
