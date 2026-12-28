@@ -24,12 +24,12 @@ class WtMark {
     static Armed := false          ; WT 的 mark 模式是否由我们打开着（幂等用）
     static Hwnd := 0               ; 武装时那个 WT 窗口
     static Stale := false          ; mark 还开着，但我们已经切走、没机会关
-    static Enabled := true
+    static Enabled := false
     static Exe := "WindowsTerminal.exe"
     static Key := "^+M"            ; WT 默认 toggleMarkMode = Ctrl+Shift+M
 
     static Declare() {
-        WtMark.Enabled := Config.Bool("Vim", "MarkMode", 1)
+        WtMark.Enabled := Config.Bool("Vim", "MarkMode", 0)
         if (!WtMark.Enabled)
             return
         WtMark.Exe := Config.Get("Vim", "MarkModeExe", WtMark.Exe)

@@ -129,6 +129,46 @@ class Modes {
     ; 别的模块哪怕按 app 作用域误命中也不许插一脚。
     ; 用法：模块 Declare 里 Modes.Solo("tray")。
     static SoloSet := Map()
+
+    ; ---------- 按窗口禁用指定模式（应用级 ModePolicy） ----------
+    ; 模块在 Declare() 中声明：Modes.Block("normal", "exe:WindowsTerminal.exe")
+    ; 规则复用 AppMatcher；多个规则之间为 OR，单条规则内部遵循 AppMatcher 的 & / | 语义。
+    ; 只限制指定模式，不影响同一窗口中的其它模式或模块。
+    static BlockSet := Map()
+    static Block(name, match, flag := true) {
+        if (name = "" || match = "")
+            return false
+        if (!Modes.BlockSet.Has(name))
+            Modes.BlockSet[name] := []
+        if (!flag) {
+            keep := []
+            for rule in Modes.BlockSet[name]
+                if (rule.spec != match)
+                    keep.Push(rule)
+            if (keep.Length)
+                Modes.BlockSet[name] := keep
+            else
+                Modes.BlockSet.Delete(name)
+            return true
+        }
+        for rule in Modes.BlockSet[name]
+            if (rule.spec = match)
+                return true
+        Modes.BlockSet[name].Push({spec: match, groups: AppMatcher.Compile(match)})
+        return true
+    }
+
+    ; target 可为 "A"、HWND 或 WindowIdentity Map。
+    static IsBlocked(name, target := "A") {
+        if (!Modes.BlockSet.Has(name))
+            return false
+        id := IsObject(target) ? target : WindowIdentity.Of(target)
+        for rule in Modes.BlockSet[name]
+            if (AppMatcher.Test(rule.groups, id))
+                return true
+        return false
+    }
+
     static Solo(name, flag := true) {
         if (!flag) {
             if (Modes.SoloSet.Has(name))
@@ -200,7 +240,11 @@ class Modes {
             return
         if (!InList(Modes.Valid, name)) {
             Util.Log("未知模式，忽略切换：" name)
-            return
+            return false
+        }
+        if (name != "base" && Modes.IsBlocked(name)) {
+            Util.Log("模式进入被窗口策略拒绝：" name "（" WindowIdentity.Text("A") "）")
+            return false
         }
         ctx := Modes.Ctx(old, name, reason)
         Modes.Call(old, "leave", ctx)
@@ -383,6 +427,12 @@ class Modes {
         if (!nh)
             return
         want := Modes.Mem.Has(nh) ? Modes.Mem[nh] : "base"
+        if (want != "base" && Modes.IsBlocked(want, nh)) {
+            if (Modes.Mem.Has(nh))
+                Modes.Mem.Delete(nh)
+            Util.Log("窗口 " nh " 命中模式禁用策略，跳过恢复：" want)
+            return
+        }
         if (want = "base" || want = Modes.Current)
             return
         if (!Modes.Resume.Has(want)) {
@@ -737,7 +787,8 @@ class KB {
             desc  := row.HasOwnProp("desc")  ? row.desc  : name
             mode  := KB.Opt(row, defaults, "mode", "*")
             app   := KB.Opt(row, defaults, "app", "*")
-            guardName := KB.Opt(row, defaults, "guard", "")
+            guardSpec := KB.Opt(row, defaults, "guard", "")
+            guardFn := (guardSpec is Func) ? guardSpec : KB.GuardByName(guardSpec)
             fn    := row.HasOwnProp("fn") ? row.fn : KB.Swallow
             doShift := row.HasOwnProp("shift") ? row.shift : false
 
@@ -749,10 +800,10 @@ class KB {
                 k := Trim(k)
                 if (k = "")
                     continue
-                KB.Add(k, fn, desc, mode, app, KB.GuardByName(guardName), id, row.key)
+                KB.Add(k, fn, desc, mode, app, guardFn, id, row.key)
                 if (doShift && KB.PlainKey(k))
                     KB.Add("+" k, KB.Swallow, desc "（Shift 吞键）"
-                         , mode, app, KB.GuardByName(guardName), "", row.key)
+                         , mode, app, guardFn, "", row.key)
             }
 
             if (row.HasOwnProp("up")) {
@@ -761,7 +812,7 @@ class KB {
                     k := Trim(k)
                     if (k != "")
                         KB.Add(k " Up", row.up, upDesc
-                             , mode, app, KB.GuardByName(guardName), "", row.key)
+                             , mode, app, guardFn, "", row.key)
                 }
             }
         }
@@ -1156,6 +1207,9 @@ class KB {
         if (Modes.SoloSet.Has(Modes.Current) && b.Mode != Modes.Current && !exempt)
             return false
         if (b.Mode != "*" && Modes.Current != b.Mode)
+            return false
+        ; 模式级窗口禁用策略同时约束动作键与自动吞键，避免被吞掉的键无法交还原应用。
+        if (b.Mode != "*" && Modes.IsBlocked(b.Mode))
             return false
         if (b.App != "*" && !Apps.Match(b.App))
             return false
