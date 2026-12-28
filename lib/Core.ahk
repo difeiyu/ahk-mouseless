@@ -154,7 +154,7 @@ class Modes {
         for rule in Modes.BlockSet[name]
             if (rule.spec = match)
                 return true
-        Modes.BlockSet[name].Push({spec: "" match, groups: AppMatcher.Compile(match)})
+        Modes.BlockSet[name].Push({spec: match, groups: AppMatcher.Compile(match)})
         return true
     }
 
