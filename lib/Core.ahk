@@ -812,7 +812,7 @@ class KB {
                     k := Trim(k)
                     if (k != "")
                         KB.Add(k " Up", row.up, upDesc
-                             , mode, app, KB.GuardByName(guardName), "", row.key)
+                             , mode, app, guardFn, "", row.key)
                 }
             }
         }
