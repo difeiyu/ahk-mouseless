@@ -141,6 +141,11 @@ class Vim {
     }
 
     static BeginVisual(*) {
+        if (Modes.IsBlocked("visual")) {
+            NativeSelection.End()
+            Util.Tip("当前窗口禁用 Vim Visual", 2500)
+            return false
+        }
         Modes.Enter("visual")
         Vim.ShowBar("visual")
         Util.Log("进入 visual 模式（Provider: " NativeSelection.ProviderName "）")
