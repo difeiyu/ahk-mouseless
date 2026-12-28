@@ -11,6 +11,7 @@ class Vim {
     static Bar := true
     static Binds := 0
     static VisualBinds := 0
+    static DisabledApps := "exe:WindowsTerminal.exe"
 
     static FreeNormalLower := "cdfgmnqrstz"
     static FreeNormalUpper := "BDEFGJKMNQRSTUWZ"
@@ -22,12 +23,16 @@ class Vim {
             return
         Vim.Redo := Config.Get("Vim", "RedoKey", "^+z")
         Vim.Bar := Config.Bool("Vim", "ModeBar", 1)
+        Vim.DisabledApps := Config.Get("Vim", "DisableApps", Vim.DisabledApps)
+        Modes.Block("normal", Vim.DisabledApps)
+        Modes.Block("visual", Vim.DisabledApps)
 
         Modes.OnLeave("normal", (*) => Vim.Leave())
         Modes.OnLeave("visual", (*) => Vim.Leave())
 
         normal := {
-            enter:      {key: "^[", desc: "进入 normal 模式（normal/visual 里按=回主模式）", mode: "*", fn: (*) => Vim.Toggle()},
+            enter:      {key: "^[", desc: "进入 normal 模式（normal/visual 里按=回主模式）", mode: "*"
+                       , guard: (*) => !Modes.IsBlocked("normal"), fn: (*) => Vim.Toggle()},
             leave:      {key: "Esc", desc: "normal：退出到主模式", fn: (*) => Vim.Leave()},
             left:       {key: "h", desc: "normal：左移一格", fn: (*) => Vim.Go("{Left}")},
             down:       {key: "j", desc: "normal：下移一行", fn: (*) => Vim.Go("{Down}")},
@@ -83,6 +88,10 @@ class Vim {
     }
 
     static Enter(*) {
+        if (Modes.IsBlocked("normal")) {
+            Util.Log("当前窗口禁用 Vim Normal：" WindowIdentity.Text("A"))
+            return false
+        }
         if (Modes.Current = "normal" || Modes.Current = "visual" || Modes.Current = "mouse")
             return
         Vim.Reset()
