@@ -40,7 +40,7 @@ class Caret {
                     , mode: "base", fn: (*) => CaretMarker.Toggle()}
         })
 
-        Util.Log("Caret 模块：已接线（模式 " Caret.ModeText() "，热键 Ctrl+Alt+C）")
+        Util.LogInfo("Caret 模块：已接线（模式 " Caret.ModeText() "，热键 Ctrl+Alt+C）")
     }
 
     ; 每个模式一个独立闭包（循环变量会被所有闭包共享，必须按值包一层）
@@ -60,5 +60,5 @@ class Caret {
     }
 }
 
-; v1.7.0 起自注册（Core 不再手写 Declare 清单）
+
 Modules.Register(Caret)

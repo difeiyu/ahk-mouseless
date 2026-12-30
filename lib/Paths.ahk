@@ -37,8 +37,17 @@ class Paths {
         DirCreate(Paths.ConfigDir)
     }
 
-    ; bin/ 下的 DLL；找不到时回退脚本根目录 / 上一级的 bin 与根目录（测试沙箱拷贝场景）
+    ; 盘符（含正斜杠）或 UNC 绝对路径直接使用；其余名称按 bin/ 相对文件解析。
+    static IsAbsolutePath(name) {
+        return RegExMatch(name, '^[A-Za-z]:[\\/]') || RegExMatch(name, '^\\\\')
+    }
+
+    ; bin/ 下的 DLL；找不到时回退脚本根目录 / 上一级的 bin 与根目录（测试沙箱拷贝场景）。
+    ; 调用方也可直接传 C:\path\to.dll 或 \\server\share\path.dll。
     static Bin(name) {
+        if (Paths.IsAbsolutePath(name))
+            return name
+
         p := Paths.BinDir "\" name
         if (FileExist(p))
             return p

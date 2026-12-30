@@ -1,9 +1,6 @@
 ; ============================================================
 ; modules/Mouse.ahk —— 用键盘控制鼠标（v1.2：移植 neo-mousekeys 的移动/滚轮/指示器）
 ;
-; v1.4 改动：
-;   进 mouse 改用 Alt+Space（Home 还给了文本编辑），退出仍是 Esc（End 也留）；
-;
 ; v1.8.0：v1.4 的两个"隐藏光标"选项（IdleHideSeconds / HideOnLeave）删除，
 ;   原因见文件末尾 v1.8.0 说明与 lib\Indicator.ahk 文件头 —— 用 idle.cur
 ;   顶替系统光标本身就是"光标消失"的根因。
@@ -92,7 +89,12 @@ class Mouse {
     static LeftHeld := false
     static RightHeld := false        ; 右键是否是我们按下的（v1.4.1：退出时不再盲发 RIGHTUP）
     static EvLog := 0                ; 非 0 时把 Ev 的参数记进这里，不真发（自检用）
-    static TickFn := (*) => Mouse.Tick()
+    static NativeWarned := Map()     ; 按决策类别去重 Rust FFI 失败日志
+    static TickError := {Count: 0, Message: "", LoggedAt: 0, Interval: 5000}
+    static LeaveError := {Count: 0, Message: "", LoggedAt: 0, Interval: 5000}
+    static ExitHookInstalled := false
+    static TickFn := (*) => Mouse.SafeTick()
+    static TickPerfLast := 0       ; Perf QPC 起点：上一次 SafeTick 入口，0 表示不统计间隔
 
     ; ---- v1.4.5：最低层吞键（KeyGuard） ----
     static UseGuard := true
@@ -162,7 +164,7 @@ class Mouse {
                        , Config.Bool("Mouse", "StopOnRelease", 1)
                        , Config.Num("Mouse", "SpeedInitial", 400)
                        , Config.Num("Mouse", "SpeedAccel", 1.175))
-        try Util.Log("位移模型=" MV (MV = "dll" ? "（" Accel.Version "）" : ""))
+        try Util.LogInfo("位移模型=" MV (MV = "dll" ? "（" Accel.Version "）" : ""))
         Wheel.Configure(Config.Num("Mouse", "WheelNormal", 20)
                       , Config.Num("Mouse", "WheelSlow", 2)
                       , Config.Bool("Mouse", "WheelInertia", 1)
@@ -349,7 +351,7 @@ class Mouse {
         DllCall("SetCursorPos", "Int", tx, "Int", ty)
         Mouse.LastMove := A_TickCount
         Mouse.CenterLog := "光标 " p.X "," p.Y " 不在窗口 " cx "," cy " " cw "x" ch " 内 → 居中到 " tx "," ty
-        try Util.Log("鼠标模式：" Mouse.CenterLog)
+        try Util.LogDebug("鼠标模式：" Mouse.CenterLog)
         return true
     }
 
@@ -357,6 +359,10 @@ class Mouse {
     static Enter(*) {
         if (Modes.Current = "mouse")
             return
+        if (!Modes.CanEnter("mouse")) {
+            Util.LogInfo("当前窗口已禁用 mouse 模式，跳过进入")
+            return
+        }
         ; 注意：这里**不**补抬任何键。进模式的键（Alt+Space）还按着修饰键，
         ; 乱发一堆 up 只会把 Alt+x 灌进前台窗口。真正的补抬在 Leave 里按
         ; "确实按住过的键"精确做。
@@ -364,6 +370,7 @@ class Mouse {
         Wheel.Reset()
         Mouse.LeftHeld := false
         Mouse.LastTick := A_TickCount
+        Mouse.ResetTickPerf()
         Mouse.LastMove := A_TickCount
         Mouse.LeftHeld := false
         Mouse.RightHeld := false
@@ -378,7 +385,7 @@ class Mouse {
         ; 系统光标里现在挂着什么都不确定；重注入一次才是确定的。
         useBefore := Indicator.Use
         if (useBefore && !Indicator.Skin("main"))
-            Util.Log("警告：进入鼠标模式时皮肤没换上，已还原系统光标（不会留半截光标）")
+            Util.LogWarn("进入鼠标模式时皮肤没换上，已还原系统光标（不会留半截光标）")
         ; v1.4.5：进模式就挂最低层吞键钩子（挡"按住/hold 漏原始字母"）
         ; v1.7.0（T3）：吞键总开关关掉时干脆不装钩子（用户明确要"不吞键"）
         ; v1.8.8（B2）：退出键（Esc）作为陷阱键交给钩子 —— 钩子层直接吞掉、Tick 派发。
@@ -386,12 +393,12 @@ class Mouse {
         Mouse.Guard := (Mouse.UseGuard && SwallowLog.Master)
                      ? KeyGuard.Start(Mouse.GuardBlock, Mouse.GuardWatch, Mouse.Key("exit")) : false
         if (Mouse.UseGuard && SwallowLog.Master && !Mouse.Guard)
-            Util.Log("警告：KeyGuard 钩子安装失败，退回纯热键吞键（可能漏键）")
+            Util.LogWarn("KeyGuard 钩子安装失败，退回纯热键吞键（可能漏键）")
         if (!Mouse.Running) {
             Mouse.Running := true
             SetTimer(Mouse.TickFn, Mouse.TickMs)
         }
-        Util.Log("进入鼠标键模式")
+        Util.LogInfo("进入鼠标键模式")
         ; v1.8.2：提示文字以前是手写的（hjkl / unyi / f,g），改键或改默认键之后
         ; 它就成了"最容易信、也最容易过期"的一份键位表 —— 用户正是按它按键然后
         ; 发现"键位偏移"。现在按**生效键位**拼，永远跟着 Mouse.K 走。
@@ -415,25 +422,22 @@ class Mouse {
     static Leave(*) {
         if (Modes.Current != "mouse")
             return
-        SetTimer(Mouse.TickFn, 0)
+        Util.GuardCall(Mouse.LeaveError, "Mouse.Leave 停止 Tick 失败", (*) => SetTimer(Mouse.TickFn, 0))
         Mouse.Running := false
-        DragWin.End()                    ; v1.7.0：退出模式一定要"放下"窗口，不留拖拽态
+        Util.GuardCall(Mouse.LeaveError, "Mouse.Leave 结束窗口拖拽失败", (*) => DragWin.End())
         Mouse.VX := 0
         Mouse.VY := 0
-        stuck := KeyGuard.DownNames()    ; 必须在 Stop 之前取：Stop 会清空按下集
-        KeyGuard.Stop()                 ; 先摘钩子，后面的 Send / 点击才不受影响
-        Mouse.Release()
-        Mouse.ClearKeys(stuck)
-        Model.Reset()
-        Wheel.Reset()
-        Modes.Leave()
+        Mouse.ReleaseInput()
+        Util.GuardCall(Mouse.LeaveError, "Mouse.Leave 重置移动模型失败", (*) => Model.Reset())
+        Util.GuardCall(Mouse.LeaveError, "Mouse.Leave 重置滚轮状态失败", (*) => Wheel.Reset())
+        Util.GuardCall(Mouse.LeaveError, "Mouse.Leave 退出模式状态失败", (*) => Modes.Leave())
         ; v1.8.0：退出一律还原系统光标（幂等，不看 Active）。
         ; 以前这里可以配 HideOnLeave=1 留一个 idle.cur 的"隐藏态"——
         ; 那是个 7×7 小圆点，顶替的是**系统**箭头/I 形光标，看着就是"光标没了"，
         ; 而且只靠 120ms 轮询撤销，切窗口/键盘移动任一条错过就永久挂着。
-        Indicator.Restore()
-        Util.Log("退出鼠标键模式")
-        Util.Tip(0, 0)
+        Util.GuardCall(Mouse.LeaveError, "Mouse.Leave 还原系统光标失败", (*) => Indicator.Restore())
+        Util.LogInfo("退出鼠标键模式")
+        Util.GuardCall(Mouse.LeaveError, "Mouse.Leave 关闭提示失败", (*) => Util.Tip(0, 0))
     }
 
     static CursorXY() {
@@ -471,7 +475,44 @@ class Mouse {
             Send(s)
     }
 
+    ; Leave 与 OnExit 共用的输入收尾。每一步都可能因钩子结构、FFI 或 SendInput 异常失败，
+    ; 但不能跳过后续摘钩、鼠标键抬起和已知键盘键补抬；DownNames 必须先于 Stop 读取。
+    static ReleaseInput() {
+        stuck := []
+        Util.GuardCall(Mouse.LeaveError, "Mouse 收尾读取按住键集合失败"
+            , (*) => stuck := KeyGuard.DownNames())
+        Util.GuardCall(Mouse.LeaveError, "Mouse 收尾卸载键盘钩子失败"
+            , (*) => KeyGuard.Stop())
+        Util.GuardCall(Mouse.LeaveError, "Mouse 收尾释放鼠标按键失败"
+            , (*) => Mouse.Release())
+        Util.GuardCall(Mouse.LeaveError, "Mouse 收尾补抬键盘按键失败"
+            , (*) => Mouse.ClearKeys(stuck))
+    }
+
     ; ---------- 每轮 ----------
+    ; SetTimer 入口只做异常隔离：Tick 是 8~33ms 级高频回调，未捕获异常会弹模态框并
+    ; 打断鼠标模式。这里不猜测失败阶段、不自动 Leave，只限流记录并保留计数供测试/诊断。
+    static ResetTickPerf() {
+        Mouse.TickPerfLast := 0
+    }
+
+    static SafeTick(*) {
+        ; Perf 默认关闭时 Now() 返回 0，这里只剩两次整数赋值和一次分支。
+        ; interval 量的是定时器回调入口间隔，work 量的是 GuardTimer+Tick 同步耗时；
+        ; 异常被 GuardTimer 吞掉时 finally 仍记录该帧，不改变异常隔离/不停表语义。
+        perfStart := Perf.Now()
+        if (perfStart && Mouse.TickPerfLast)
+            Perf.Mark("mouse.tick.interval", Mouse.TickPerfLast)
+        Mouse.TickPerfLast := perfStart
+        try {
+            Util.GuardTimer(Mouse.TickError
+                , "Mouse.Tick 定时器异常已隔离，未自动退出鼠标模式"
+                , (*) => Mouse.Tick())
+        } finally {
+            Perf.Mark("mouse.tick.work", perfStart)
+        }
+    }
+
     static Tick(*) {
         Mouse.TickCount += 1
         ; v1.8.8（B2）：退出键在钩子层被吞了，这里把它兑现成"退出模式"。
@@ -479,7 +520,7 @@ class Mouse {
         ; 否则它会留到下一次进模式，一进去就自己退。
         if (KeyGuard.TakeTrap()) {
             if (Modes.Current = "mouse")
-                Util.Log("鼠标模式：钩子层接到退出键（陷阱键）→ 退出")
+                Util.LogDebug("鼠标模式：钩子层接到退出键（陷阱键）→ 退出")
             Mouse.Leave()
             return
         }
@@ -487,12 +528,13 @@ class Mouse {
             return
 
         now := A_TickCount
-        dt := now - Mouse.LastTick
+        rawDt := now - Mouse.LastTick
         Mouse.LastTick := now
-        if (dt <= 0)
+        dt := NativeRuntime.ClampDt(rawDt, Mouse.TickMs)
+        if (dt = "") {
+            Mouse.WarnNative("dt")
             dt := Mouse.TickMs
-        if (dt > 100)                 ; 被系统挂起过，别让它一次跳很远
-            dt := 100
+        }
 
         ; v1.8.1：光标自愈看门狗（200ms 一次，代价 = 1 次 GetCursorInfo）。
         ; 用户实测：① Windows/应用把光标藏起来后进鼠标模式 —— 光标一直不出现；
@@ -507,26 +549,46 @@ class Mouse {
         if (!Apps.Excluded()) {
             ; 左键自愈：物理键已经抬起，但我们没收到 Up 事件 → 主动抬
             kLD := Mouse.Key("leftDown")
-            if (Mouse.LeftHeld && kLD != "" && !Mouse.Phys(kLD))
-                Mouse.LeftUp()
+            if (Mouse.LeftHeld && kLD != "") {
+                ; 仅在原条件会读取 Phys 时取一次态，短路顺序不变；是否补抬由 Rust 判定。
+                boundDown := Mouse.Phys(kLD)
+                healLD := false
+                healDecision := NativeRuntime.ButtonNeedsHeal(true, boundDown)
+                if (healDecision = "")
+                    Mouse.WarnNative("btn-heal")
+                else
+                    healLD := healDecision
+                if (healLD)
+                    Mouse.LeftUp()
+            }
 
             slow := (Mouse.SlowKey != "" && Mouse.Phys(Mouse.SlowKey))
             gated := Mouse.ModDown()
-            factor := slow ? Mouse.SlowFactor : 1.0
+            factor := 1.0
 
-            ; 方向求和（neo 的 axisMap：Left -1 / Right +1 / Down +1 / Up -1）
-            dirX := 0
-            dirY := 0
+            ; 物理键读取仍在 AHK；四向求和与慢速倍率使用 Rust 纯决策。
             kL := Mouse.Key("left"), kR := Mouse.Key("right")
             kU := Mouse.Key("up"),   kD := Mouse.Key("down")
-            if (kL != "")
-                dirX += -Mouse.Phys(kL)
-            if (kR != "")
-                dirX += Mouse.Phys(kR)
-            if (kU != "")
-                dirY += -Mouse.Phys(kU)
-            if (kD != "")
-                dirY += Mouse.Phys(kD)
+            pL := (kL != "") ? Mouse.Phys(kL) : 0
+            pR := (kR != "") ? Mouse.Phys(kR) : 0
+            pU := (kU != "") ? Mouse.Phys(kU) : 0
+            pD := (kD != "") ? Mouse.Phys(kD) : 0
+
+            dirX := 0
+            dirY := 0
+            xy := NativeRuntime.AxisXY(pL, pR, pU, pD)
+            if (xy = "") {
+                Mouse.WarnNative("axis")
+            } else {
+                dirX := xy[1]
+                dirY := xy[2]
+            }
+
+            speedFactor := NativeRuntime.SpeedFactor(slow, Mouse.SlowFactor)
+            if (speedFactor = "")
+                Mouse.WarnNative("factor")
+            else
+                factor := speedFactor
 
             d := Model.Step(dt, dirX, dirY, factor, gated)
             Mouse.VX := d.X
@@ -537,14 +599,14 @@ class Mouse {
                 if (Mouse.Dbg) {
                     p := Mouse.CursorXY()   ; v1.7.2：以前写成 Mouse.Pos()（不存在），
                                             ; 一开 DragTrace 就抛错弹框，模式当场卡死
-                    try FileAppend(A_TickCount "`tdt=" dt "`tdir=" dirX "," dirY "`td=" d.X "," d.Y
+                    Util.WriteTrace("mouse-trace.log", A_TickCount "`tdt=" dt "`tdir=" dirX "," dirY "`td=" d.X "," d.Y
                                  . "`tcursor=" p.X "," p.Y "`tmode=" Mouse.MoveMode
-                                 . "`tdrag=" (DragWin.Active ? 1 : 0) "`n"
-                                 , Paths.Log("mouse-trace.log"), "UTF-8")
+                                 . "`tdrag=" (DragWin.Active ? 1 : 0) "`n")
                 }
             }
 
-            Wheel.Step(dt, Mouse.WheelDir(gated), slow, gated)
+            wheelDir := Mouse.WheelDir(gated)
+            Wheel.Step(dt, wheelDir, slow, gated)
             if (Wheel.Busy())
                 Mouse.LastMove := now
 
@@ -553,11 +615,17 @@ class Mouse {
                 DragWin.Step()
         }
 
-        ; 空闲自动退出（M18）
-        if (Mouse.IdleSeconds > 0 && now - Mouse.LastMove > Mouse.IdleSeconds * 1000) {
+        ; 空闲自动退出（M18）；阈值与毫秒比较由 Rust 纯函数判定。
+        idleExpired := false
+        idleDecision := NativeRuntime.IdleExpired(Mouse.IdleSeconds, now, Mouse.LastMove)
+        if (idleDecision = "")
+            Mouse.WarnNative("idle")
+        else
+            idleExpired := idleDecision
+        if (idleExpired) {
             Mouse.Leave()
             Util.Tip("鼠标键模式：空闲 " Round(Mouse.IdleSeconds) " 秒，已自动退出", 1800)
-            Util.Log("鼠标键模式：空闲超时退出")
+            Util.LogInfo("鼠标键模式：空闲超时退出")
         }
     }
 
@@ -570,17 +638,20 @@ class Mouse {
         dn := Mouse.Phys(Mouse.Key("wheelDown"))
         lf := Mouse.Phys(Mouse.Key("wheelLeft"))
         rt := Mouse.Phys(Mouse.Key("wheelRight"))
-        if ((up && dn) || (lf && rt))
+        code := NativeRuntime.WheelResolve(up, dn, lf, rt)
+        if (code = "") {
+            Mouse.WarnNative("wheel-dir")
             return ""
-        if (lf)
-            return "left"
-        if (dn)
-            return "down"
-        if (up)
-            return "up"
-        if (rt)
-            return "right"
-        return ""
+        }
+        names := ["up", "down", "left", "right"]
+        return code >= 0 ? names[code + 1] : ""
+    }
+
+    static WarnNative(kind) {
+        if (Mouse.NativeWarned.Has(kind))
+            return
+        Mouse.NativeWarned[kind] := true
+        try Util.LogWarn("Mouse.Tick Rust 决策不可用[" kind "]，已采用安全空值：" NativeRuntime.Err)
     }
 
     static ModDown() {
@@ -674,8 +745,13 @@ class Mouse {
         ; 进模式的热键是 Alt+Space，那只 Space 的"抬起"会落在已经进模式之后，
         ; 命中 Space Up 这条绑定 → 无条件 mouse_event(LBUTTONUP) = 一次凭空抬起，
         ; 前台程序（资源管理器之类）会当成一次点击。和 v1.4 修过的右键那处同源。
-        if (Mouse.LeftHeld || GetKeyState("LButton", "P"))
+        ; Phase 3.7-shadow：先用同一表达式得到是否补发，再只读对照（不改注入）。
+        physLUp := GetKeyState("LButton", "P")
+        emitLUp := NativeRuntime.ButtonShouldUp(Mouse.LeftHeld, physLUp)
+        if (emitLUp = 1)
             Mouse.Ev(0x0004)
+        else if (emitLUp = "")
+            Mouse.WarnNative("left-up")
         Mouse.LeftHeld := false
         if (Modes.Current = "mouse") {
             Indicator.Set("main")
@@ -688,6 +764,8 @@ class Mouse {
         Mouse.RightHeld := true
     }
     static RightUp(*) {
+        ; 未迁移到 ButtonShouldUp：此处历史上是无条件 RIGHTUP，而 Rust 守卫是
+        ; held || physical；两者差异仍需真机确认右键菜单/拖拽取消语义后再切换。
         Mouse.Ev(0x0010)
         Mouse.RightHeld := false
     }
@@ -710,29 +788,38 @@ class Mouse {
     ; 右键点击，于是弹出右键菜单（用户实测："退出后弹出右键效果"）。
     ; 现在只补发"我们确实按下过、或物理上还按着"的键。
     static Release() {
-        if (Mouse.LeftHeld || GetKeyState("LButton", "P"))
+        physLRel := GetKeyState("LButton", "P")
+        emitLRel := NativeRuntime.ButtonShouldUp(Mouse.LeftHeld, physLRel)
+        if (emitLRel = 1)
             Mouse.Ev(0x0004)
+        else if (emitLRel = "")
+            Mouse.WarnNative("release-left")
         Mouse.LeftHeld := false
-        if (Mouse.RightHeld || GetKeyState("RButton", "P"))
+
+        physRRel := GetKeyState("RButton", "P")
+        emitRRel := NativeRuntime.ButtonShouldUp(Mouse.RightHeld, physRRel)
+        if (emitRRel = 1)
             Mouse.Ev(0x0010)
+        else if (emitRRel = "")
+            Mouse.WarnNative("release-right")
         Mouse.RightHeld := false
     }
 
     ; ---------- 收尾 ----------
     static InstallExitHook() {
+        if (Mouse.ExitHookInstalled)
+            return
+        Mouse.ExitHookInstalled := true
         OnExit((*) => Mouse.OnExit())
     }
 
     static OnExit(*) {
-        SetTimer(Mouse.TickFn, 0)
+        Util.GuardCall(Mouse.LeaveError, "Mouse.OnExit 停止 Tick 失败", (*) => SetTimer(Mouse.TickFn, 0))
         Mouse.Running := false
         Mouse.VX := 0
         Mouse.VY := 0
-        stuck := KeyGuard.DownNames()
-        KeyGuard.Stop()
-        Mouse.Release()
-        Mouse.ClearKeys(stuck)
-        Indicator.Restore()
+        Mouse.ReleaseInput()
+        Util.GuardCall(Mouse.LeaveError, "Mouse.OnExit 还原系统光标失败", (*) => Indicator.Restore())
         ; v1.8.0：**必须显式 return 0**。
         ; OnExit 回调返回非 0 = 取消退出（WinState/SwallowLog 里已经踩过一次）；
         ; Indicator.Restore() 现在恒返回 1（v1.8.0 起它不再看 Active 早退），

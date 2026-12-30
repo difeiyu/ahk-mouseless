@@ -44,7 +44,7 @@ class ClipStash {
         while (ClipStash.Stack.Length > ClipStash.Depth)
             ClipStash.Stack.RemoveAt(1)
         Util.Tip("已压栈（栈深 " ClipStash.Stack.Length "）", 900)
-        Util.Log("剪贴板压栈：长度 " StrLen(txt) "，栈深 " ClipStash.Stack.Length)
+        Util.LogInfo("剪贴板压栈：长度 " StrLen(txt) "，栈深 " ClipStash.Stack.Length)
     }
 
     static Pop(*) {
@@ -58,9 +58,9 @@ class ClipStash {
             ; 写剪贴板是异步的，等它落地再提示，否则用户 Ctrl+V 可能拿到旧内容
             ClipWait(0.3, 1)
         } catch as err
-            Util.Log("写剪贴板失败：" err.Message)
+            Util.LogWarn("写剪贴板失败：" err.Message)
         Util.Tip("已弹栈（剩 " ClipStash.Stack.Length " 条）", 900)
-        Util.Log("剪贴板弹栈：长度 " StrLen(txt) "，剩 " ClipStash.Stack.Length)
+        Util.LogInfo("剪贴板弹栈：长度 " StrLen(txt) "，剩 " ClipStash.Stack.Length)
     }
 
     static Clear(*) {

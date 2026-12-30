@@ -9,28 +9,39 @@ fire.log
 /build/
 /out/
 
-# 测试产物（真按键 / 截图 / 输出）
-/test/
-!/test/blackbox/
+export-keymap.ahk
+ARCHITECTURE.md
 
 /docs/
-!/docs/demo.mp4
 !/docs/demo.gif
+
+# 测试：源码、脚本和测试夹具进版本库；只忽略生成的输出/截图/本地夹具数据。
+/test/
 
 # 系统垃圾
 Thumbs.db
 desktop.ini
 .DS_Store
 
-# 
-*.md
-!README.md
+# 根目录过程日志（体量大、易过期）；架构/使用文档和 docs/ 进版本库。
+/Bug.md
+/CONTEXT.md
+/TASKS.md
+/DECISIONS.md
+/PERFORMANCE.md
+/开发日志.md
+/会话上下文.md
+/批次进度.md
+/AHK-v2-踩坑清单.md
+/模块开发手册.md
 
 
 # 运行期状态（每个用户自己生成，不进仓库）
 /config/stats.ini
 /config/swallow.ini
 /config/winstate.ini
+/config/pytest.ini
+
 
 # Python 缓存（pytest）
 .pytest_cache/
@@ -40,3 +51,4 @@ __pycache__/
 # 运行期数据（logs/ traces、data/ 用户笔记）
 /logs/
 /data/
+/temp/

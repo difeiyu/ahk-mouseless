@@ -24,6 +24,9 @@
 ;      `WheelInertia=0` 即可退回 neo 的"松手即停"。
 ; ============================================================
 
+; 滚轮运动模型已收敛到 native_runtime.dll；本类只保留 Win32 路由/注入与 AHK 状态镜像。
+#Include NativeRuntime.ahk
+
 class Wheel {
     static Normal := 20.0        ; 格/秒（≈ neo 的 20.8）
     static Slow   := 2.0         ; 格/秒（≈ neo 的 1.67）
@@ -39,6 +42,9 @@ class Wheel {
     static Acc  := 0.0           ; 亚单位余量
     static Axis := "v"           ; 惯性滑行要记住轴：v 垂直 / h 水平
     static DryRun := false       ; true = 只算不发（测试用）
+    static LastRoute := ""       ; 最近一次解析出的注入路由：mouse/post
+    static LastQuantize := 0     ; 最近一次 Step 是否实际走 mouse 整格量化
+    static NativeWarned := Map() ; 按配置/复位/推进类别去重 FFI 失败日志
 
     ; 滚轮"发给谁"，三种口径：
     ;   auto（默认，v1.7.4）—— 指针在**前台窗口这棵树**上：交给系统按指针派发
@@ -67,6 +73,9 @@ class Wheel {
             Wheel.Decay := decay
         if (target = "pointer" || target = "window" || target = "auto")
             Wheel.Target := target
+        if (NativeRuntime.WheelConfig(Wheel.Normal, Wheel.Slow, Wheel.Inertia
+                                    , Wheel.Decay, Wheel.StopBelow) = "")
+            Wheel.WarnNative("config")
     }
 
     ; 指针位置：**必须**用 DllCall("GetCursorPos")
@@ -151,66 +160,72 @@ class Wheel {
         return "post"
     }
 
-    ; 取整到整格（120 单位）：真滚轮只认整格，很多程序对 <120 的增量直接无视。
-    ; 返回 0 = 这一帧还不够一格。
+    ; 整格量化由 Rust WheelModel::whole 提供；这里不再保留第二份取整公式。
     static Whole(n) {
-        if (n = 0)
-            return 0
-        return (n < 0) ? -((-n) // Wheel.DELTA) * Wheel.DELTA
-                       : (n // Wheel.DELTA) * Wheel.DELTA
+        return NativeRuntime.WheelWhole(n)
     }
 
     static Reset() {
         Wheel.Vel := 0.0
         Wheel.Acc := 0.0
         Wheel.Axis := "v"
+        if (NativeRuntime.WheelReset() = "")
+            Wheel.WarnNative("reset")
+    }
+
+    static WarnNative(kind) {
+        if (Wheel.NativeWarned.Has(kind))
+            return
+        Wheel.NativeWarned[kind] := true
+        try Util.LogWarn("Wheel 原生模型不可用[" kind "]：" NativeRuntime.Err)
+    }
+
+    static DirCode(dir) {
+        if (dir = "up")
+            return 0
+        if (dir = "down")
+            return 1
+        if (dir = "left")
+            return 2
+        if (dir = "right")
+            return 3
+        return -1
     }
 
     ; dir: "" / "up" / "down" / "left" / "right"
     ; 返回本轮发出的单位数（测试用，实际已发出去）
     static Step(dtMs, dir, slow, gated) {
-        ; 门控（Ctrl/Win 按住）：立刻停，不留惯性 —— 和 neo 一样"整段不滚"
-        if (gated) {
+        Wheel.LastQuantize := 0
+        route := ""
+        quantize := 0
+
+        ; 空闲帧不做窗口探测；门控帧由 Rust 模型直接清空速度/累加器。
+        active := gated || dir != "" || Wheel.Vel != 0 || Wheel.Acc != 0
+        if (!gated && active) {
+            route := Wheel.Route()
+            Wheel.LastRoute := route
+            if (route = "mouse" && !Wheel.DryRun) {
+                quantize := 1
+                Wheel.LastQuantize := 1
+            }
+        }
+
+        r := NativeRuntime.WheelStep(dtMs, Wheel.DirCode(dir), slow, gated, quantize)
+        if (r = "") {
+            Wheel.WarnNative("step")
             Wheel.Vel := 0.0
             Wheel.Acc := 0.0
+            Wheel.Axis := "v"
             return 0
         }
-        if (dtMs <= 0)
-            dtMs := 1
 
-        if (dir != "") {
-            target := (slow ? Wheel.Slow : Wheel.Normal) * Wheel.DELTA
-            Wheel.Vel := (dir = "left" || dir = "down") ? -target : target
-            Wheel.Axis := (dir = "left" || dir = "right") ? "h" : "v"
-        } else if (Wheel.Inertia && Wheel.Vel != 0) {
-            Wheel.Vel *= Wheel.Decay ** (dtMs / 10.0)
-            if (Abs(Wheel.Vel) < Wheel.StopBelow)
-                Wheel.Vel := 0.0
-        } else {
-            Wheel.Vel := 0.0
-        }
+        n := r[1]
+        Wheel.Vel := r[2]
+        Wheel.Acc := r[3]
+        Wheel.Axis := (r[4] = 1) ? "h" : "v"
 
-        if (Wheel.Vel = 0 && Wheel.Acc = 0)
-            return 0
-
-        acc := Wheel.Acc + Wheel.Vel * dtMs / 1000.0
-        ; 1e-9 余量同上：2.4×5 在浮点里凑不到整 12，会让慢速档系统性少滚
-        n := (acc < 0) ? Ceil(acc - 1e-9) : Floor(acc + 1e-9)
-        Wheel.Acc := acc - n
-        if (n = 0)
-            return 0
-
-        route := Wheel.Route()
-        if (route = "mouse" && !Wheel.DryRun) {
-            whole := Wheel.Whole(n)
-            if (whole = 0) {
-                Wheel.Acc += n
-                return 0
-            }
-            Wheel.Acc += n - whole
-            n := whole
-        }
-        Wheel.Emit(n, Wheel.Axis = "h", route)
+        if (n != 0)
+            Wheel.Emit(n, Wheel.Axis = "h", route)
         return n
     }
 

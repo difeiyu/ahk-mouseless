@@ -7,6 +7,8 @@
 ![Demo](docs/demo.gif)
 
 
+---
+
 ### 我可以用它做什么
 
 ```text
@@ -20,6 +22,8 @@
 - 不同窗口可以有不同的操作规则和模式记忆。
 - 功能以模块组织，应用专属行为可以独立扩展。
 
+---
+
 ## 核心体验
 
 ### 1. 移动与点击
@@ -32,7 +36,7 @@
 
 `Ctrl + [` 进入 Vim Normal。
 
-使用 `hjkl`、`web`、`0$` 等移动，执行删除、复制、粘贴和编辑命令。`v/V` 进入 Visual。
+使用 `hjkl`、`web`、`0$` 等移动，执行删除、复制、粘贴和编辑命令。`v/V` 进入 Visual
 
 ### 3. 找到界面目标
 
@@ -40,38 +44,17 @@
 
 UIA 或 Segment 采集候选目标，Hint 分配标签; 跳转到标签后，默认由鼠标模式接管
 
-### 4. jkhl移动在资源管理器，托盘里的支持
+### 4. jkhl移动在资源管理器、托盘、剪贴板的支持
 
-资源管理器使用 `j/k/h/l` 导航；`Ctrl+h` 聚焦目录导航, `Ctrl+l` 聚焦文件列表, `Ctrl+o` 返回上一级, `o` 打开从菜单[可继续使用`jkhl`]
-`Win + B` 进入托盘溢出窗口导览, `jkhl` 移动, `io` 点击。
+- 资源管理器使用 `j/k/h/l` 导航；`Shift+H/J/K/L` 连续扩选，`Ctrl+J/K` 移动多选焦点,用 `Space` 选中；`Ctrl+h` 聚焦目录导航, `Ctrl+l` 聚焦文件列表, `Ctrl+o` 返回上一级, `o` 打开菜单[可继续使用`jkhl`]。
 
-### 5. 管理桌面状态
+- `Win + B` 进入托盘溢出窗口导览, `jkhl` 移动, `io` 点击。
+- `jk` 剪贴板上下移动
+- `Win + Shift + Left/Right` 移动到下一个桌面
+- `Win + Alt + Left/Right` 将当前窗口移动到下一个桌面
 
-使用 Desktop 模块切换虚拟桌面、移动窗口；WinState 记住窗口位置和上次模式。鼠标模式可抓取窗口拖动。PowerToys Peek 有独立模块适配。
 
-## 三件事理解架构
-
-### WindowIdentity：不只看 ahk_exe
-
-项目记录窗口的 HWND、PID、进程名、完整路径、窗口类、标题和根窗口。AppMatcher 可组合这些字段匹配目标窗口。
-
-例如：
-
-```text
-exe:example.exe&class:ExampleMainWindow&title:*Editor*
-```
-
-这比只按进程名区分窗口更精确。
-
-### Events：由 Windows 事件驱动
-
-`Events.On()` 和 `Events.Bind()` 订阅 focus、create、destroy、show、hide、minimize、restore、objectfocus 等事件。
-
-不需要每个模块都自己写前台窗口轮询。
-
-### KB：键位集中声明与检查
-
-模块通过 `KB.Bind()` 声明动作，Core 统一验证和注册。`keys.ini` 可以覆盖键位，`none` 可以停用动作。启动时会检查冲突，不依赖模块加载顺序静默覆盖。
+---
 
 ## 扩展一个 example.exe 模块
 
@@ -111,25 +94,33 @@ Modules.Register(ExampleApp)
 #Include modules\ExampleApp.ahk
 ```
 
-模块由 Core 统一调用 `Declare()`；设置台可显示模块状态。骨架生成不会替你自动 Include。
+
+---
 
 ## 快速开始
 
 **依赖**
 
 - Windows 10 / 11 x64
+- AutoHotkey64 v2
 
 ```powershell
 git clone https://github.com/difeiyu/ahk-mouseless.git
 cd ahk-mouseless
 ```
 
-运行 `AutoHotkey64.ahk`。托盘菜单可以打开设置台、重载和退出。
+运行 `AutoHotkey64.ahk`。左键单击托盘图标->打开设置台->自定义按键配置
 
-主要调整：
+## 本地验证
 
-- `config/config.ini`：功能行为。
-- `config/keys.ini`：键位覆盖。
-- `config/match.ini`：可选规则文件，仓库当前未提供默认文件。
+离线回归：
 
+```powershell
+pwsh .\test\run-offline.ps1
+```
 
+导出默认生效键位表：
+
+```powershell
+pwsh .\bin\export-keymap.ps1
+```

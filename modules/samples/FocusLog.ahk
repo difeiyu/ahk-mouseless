@@ -69,8 +69,8 @@ class FocusLog {
             for exe, sec in FocusLog.Totals
                 IniWrite(sec, FocusLog.File, "seconds", exe)
         } catch as err
-            Util.Log("focuslog 写盘失败：" err.Message)
-        Util.Log("窗口停留时间已落盘（" FocusLog.Totals.Count " 个进程）")
+            Util.LogWarn("focuslog 写盘失败：" err.Message)
+        Util.LogInfo("窗口停留时间已落盘（" FocusLog.Totals.Count " 个进程）")
     }
 
     static Load(*) {

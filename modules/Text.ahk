@@ -6,6 +6,8 @@
 ; hotstrings.txt 或设置台的"热字串"页，不要动这张表。
 ; ============================================================
 
+#Include ..\lib\IniText.ahk
+
 class Text {
     static File := Paths.ConfigFile("hotstrings.txt")
 
@@ -65,9 +67,7 @@ class Text {
         out := Map()
         if (!FileExist(Text.File))
             return out
-        txt := ""
-        try txt := FileRead(Text.File, "UTF-8")
-        txt := StrReplace(txt, Chr(0xFEFF), "")      ; 去掉 BOM
+        txt := IniText.ReadFile(Text.File)
         for line in StrSplit(txt, "`n", "`r") {
             line := Trim(line)
             if (line = "" || SubStr(line, 1, 1) = "#")

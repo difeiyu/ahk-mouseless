@@ -70,7 +70,7 @@ class AppSwitch {
             return
         }
         AppSwitch.Activate(h)
-        Util.Log("切回上一个窗口：" h)
+        Util.LogInfo("切回上一个窗口：" h)
     }
 
     static ToExe(exe) {
@@ -82,7 +82,7 @@ class AppSwitch {
             return
         }
         AppSwitch.Activate(h)
-        Util.Log("切到 " exe "（hwnd " h "）")
+        Util.LogInfo("切到 " exe "（hwnd " h "）")
     }
 
     static Activate(h) {
@@ -91,7 +91,7 @@ class AppSwitch {
                 return
             WinActivate("ahk_id " h)
         } catch as err
-            Util.Log("激活窗口失败（" h "）：" err.Message)
+            Util.LogWarn("激活窗口失败（" h "）：" err.Message)
     }
 
     static Dump(*) {
@@ -102,7 +102,7 @@ class AppSwitch {
             s .= "`n  " h "  " (WinExist("ahk_id " h) ? WinGetProcessName("ahk_id " h) : "（已关）")
             i -= 1
         }
-        Util.Log(s)
+        Util.LogInfo(s)
         Util.Tip("窗口历史已写进日志", 1000)
     }
 }

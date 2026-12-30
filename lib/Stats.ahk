@@ -22,7 +22,8 @@ class Stats {
     static Dirty := false
     static Enabled := true
     static TimerOn := false
-    static FlushFn := (*) => Stats.Save()
+    static LastError := ""
+    static FlushFn := (*) => Stats.FlushSafe()
 
     static Key(id) => StrReplace(id, ".", "_")
     ; 反向映射：文件里 ime_english_total → 动作 ID ime.english
@@ -82,12 +83,13 @@ class Stats {
     }
 
     ; 全量重写（条目只有几十条，比逐条 IniWrite 更不容易写坏）
-    ; 编码用 UTF-8-RAW：带 BOM 的话 IniRead 会读不出段名
+    ; 编码用 UTF-8-RAW：带 BOM 的话 IniRead 会读不出段名。
+    ; 原子替换失败时保留 Dirty，由调用方决定提示或延迟重试。
     static Save(*) {
         if (!Stats.Enabled || !Stats.Dirty)
-            return
+            return true
         Stats.EnsureLoaded()
-        txt := "; 自动生成，别手改（设置台可以清零）`n[Stats]`n"
+        txt := "; 自动生成，别手改`n[Stats]`n"
         for id, e in Stats.Data {
             k := Stats.Key(id)
             txt .= k "_total=" . e.n . "`n"
@@ -96,9 +98,23 @@ class Stats {
             if (e.last != "")
                 txt .= k "_last=" . e.last . "`n"
         }
-        try FileDelete(Stats.File)
-        FileAppend(txt, Stats.File, "UTF-8-RAW")
+        SettingsStore.WriteTextAtomic(Stats.File, txt, "UTF-8-RAW")
         Stats.Dirty := false
+        Stats.LastError := ""
+        return true
+    }
+
+    ; 定时器/退出回调不能让写盘异常变成模态错误；保留 Dirty 并记录 WARN。
+    static FlushSafe(*) {
+        try {
+            Stats.Save()
+            return true
+        } catch as e {
+            Stats.Dirty := true
+            Stats.LastError := e.Message
+            try Util.LogWarn("统计落盘失败，将保留 Dirty 待下次重试：" e.Message)
+            return false
+        }
     }
 
     static Reset(id) {

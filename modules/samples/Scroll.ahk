@@ -11,7 +11,7 @@
 ;   Modes.On("scroll")...      其它模块也能订阅本模式的进出
 ;   KB.Bind + KB.SwallowRest   一张表声明全部键；没用到的字母自动吞掉
 ;   ModeBar.Show(state,color)  顶部提示条（自定义颜色）
-;   Config.Bool / Util.Log / Util.Tip
+;   Config.Bool / Util.LogInfo / Util.Tip
 ;
 ; 入口：Ctrl+Alt+S（主模式里按得到）      退出：Esc
 ; 开关：config.ini [Scroll] Enabled=0
@@ -69,7 +69,7 @@ class Scroll {
         Modes.Enter("scroll")
         if (Scroll.Bar)
             ModeBar.Show("scroll", "0A84FF")     ; 蓝条：和 normal 绿 / visual 紫区分
-        Util.Log("进入滚动模式")
+        Util.LogInfo("进入滚动模式")
         Util.Tip("滚动模式：j k 三行 / d u 半屏 / f b 翻页 / g G 首尾 / Esc 退出", 1600)
     }
 
@@ -78,7 +78,7 @@ class Scroll {
             return
         Modes.Leave()
         ModeBar.Hide()
-        Util.Log("离开滚动模式，回主模式")
+        Util.LogInfo("离开滚动模式，回主模式")
         Util.Tip(0, 0)
     }
 

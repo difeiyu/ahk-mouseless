@@ -1,66 +1,79 @@
 ; ============================================================
-; lib/Events.ahk —— 系统窗口 / 控件事件（v1.6）
+; lib/Events.ahk —— 顶层窗口生命周期事件
 ;
-; 目标：让模块"知道"窗口什么时候 创建 / 前台聚焦 / 失去焦点 / 销毁，
-;       以及焦点落到了窗口里的哪个控件 —— 全由系统推送，**没有任何轮询**。
+; 目标：只观察顶层 HWND 的生命周期和前台状态，不观察窗口内部控件。
 ;
-; 一层机制全覆盖，都走 SetWinEventHook（WINEVENT_OUTOFCONTEXT）：
-;   窗口级（idObject=0）：create / destroy / show / hide / focus / blur
-;                        / minimize / restore
-;   控件级（EVENT_OBJECT_FOCUS）：objectfocus —— 带 obj / child 标识
+; 事件来源：SetWinEventHook / WINEVENT_OUTOFCONTEXT
+;   focus      EVENT_SYSTEM_FOREGROUND（由前台窗口变化产生）
+;   minimize   EVENT_SYSTEM_MINIMIZESTART
+;   restore    EVENT_SYSTEM_MINIMIZEEND
+;   create     EVENT_OBJECT_CREATE（仅顶层 HWND）
+;   destroy    EVENT_OBJECT_DESTROY（仅顶层 HWND）
+;   show       EVENT_OBJECT_SHOW（仅顶层 HWND）
+;   hide       EVENT_OBJECT_HIDE（仅顶层 HWND）
+;   blur       由 focus 切换合成，不单独注册系统事件
 ;
-; v1.6 改了三件事（v1.5 的老问题）：
-;   1. **去掉 60ms 的 Drain 定时器**。回调不再用 "Fast"（那是一段裸中断，
-;      在里面 Send / 建 Map 会跟同进程的 Send 死锁），改成普通回调 →
-;      AHK 把它跑成一个正常线程，可以安全地直接派发订阅者。
-;      实测（v1.6 期间的一次计时探针）：两条通道逐条同刻到达（14/14，avg 4.5ms），
-;      也就是那个定时器从来没帮忙降延迟，只是多了一个来源。
-;   2. **重入保护**：订阅者里 Send / WinActivate 会再产生事件。正在派发时
-;      新事件只入队，派发完一次性放完 —— 没有定时器也不会有重入地狱。
-;   3. **On() 自动装钩子**：v1.5 里"先 On 后 Start"会让窗口级事件整批收不到
-;      （实测 4/4 复现），现在 On / Bind 会自己把 Events.Start() 叫起来。
+; 两层过滤：
+;   1. idObject=0 且 idChild=0：只接受 HWND 自身，不接受其无障碍子对象。
+;   2. GetAncestor(hwnd, GA_ROOT)=hwnd：只接受顶层 HWND，排除 WS_CHILD 子窗口/控件。
 ;
-; 用法（订阅 = 一次声明，不用轮询）：
-;   Events.Bind("focus", "WindowsTerminal.exe", fn)      ; 前台变成本进程时回调
-;   Events.Bind("focus", "*", fn)                        ; 任何前台变化
-;   Events.On("destroy", fn)                             ; 不过滤（= Bind(..., "*")）
+; 为正确处理 DESTROY（回调发生时 HWND 可能已经失效），启动时用 EnumWindows
+; 建立顶层 HWND 快照；运行期间通过 CREATE 增量维护。缓存同时保存 PID，
+; 因此销毁事件不依赖失效 HWND 再查询进程归属。
 ;
-; 负载（Map）：
-;   event  create|destroy|show|hide|focus|blur|minimize|restore|objectfocus
-;   hwnd   窗口句柄（objectfocus 时也是它，控件靠 obj/child 定位）
+; 不轮询。SetWinEventHook 的 idProcess/idThread 均为 0，监听当前桌面上的
+; 所有进程；SkipOwn 只控制派发，不影响 LastFg 状态跟踪。
+;
+; 用法：
+;   Events.Bind("focus", "WindowsTerminal.exe", fn)
+;   Events.Bind("focus", "*", fn)
+;   Events.On("destroy", fn)
+;
+; 负载：
+;   event  create|destroy|show|hide|focus|blur|minimize|restore
+;   hwnd   顶层窗口句柄
 ;   old    focus/blur 配对用的另一端窗口
-;   obj    objectfocus 的 idObject（0=窗口本身）
-;   child  objectfocus 的 idChild
 ;   time   WinEvent 的 dwmsEventTime
-;   info   {hwnd,title,class,pid,name,exists}   name = 进程名（按 pid 缓存）
+;   info   {hwnd,title,class,pid,name,path,root,exists}
 ; ============================================================
 
 class Events {
-    ; ---- 事件表：名字 → WinEvent id ----
+    ; ---- 事件表：只包含窗口生命周期事件 ----
     static EV := Map("focus",      0x0003   ; EVENT_SYSTEM_FOREGROUND
                     , "minimize",  0x0016   ; EVENT_SYSTEM_MINIMIZESTART
                     , "restore",   0x0017   ; EVENT_SYSTEM_MINIMIZEEND
                     , "create",    0x8000   ; EVENT_OBJECT_CREATE
                     , "destroy",   0x8001   ; EVENT_OBJECT_DESTROY
                     , "show",      0x8002   ; EVENT_OBJECT_SHOW
-                    , "hide",      0x8003   ; EVENT_OBJECT_HIDE
-                    , "objectfocus", 0x8005) ; EVENT_OBJECT_FOCUS（控件级）
-    static Name := Map()                    ; id → 名字（回调里反查）
+                    , "hide",      0x8003)  ; EVENT_OBJECT_HIDE
+    ; 三个连续范围覆盖全部七种系统事件，避免逐事件安装七个 Hook。
+    static HookRanges := [[0x0003, 0x0003], [0x0016, 0x0017], [0x8000, 0x8003]]
+    static Name := Map()                    ; WinEvent id → 事件名
 
     static Subs := Map()                    ; 事件名 → [回调]
     static Hooks := []                      ; SetWinEventHook 的句柄
     static Cb := 0                          ; CallbackCreate 的指针（必须留住）
     static CbBind := 0                      ; ObjBindMethod 的句柄（同样要留住）
     static Inbox := []                      ; 派发中又来的事件先攒这儿
-    static LastFg := 0                      ; 最近一次前台窗口
+    static TopWindows := Map()              ; 顶层 HWND → PID（含销毁前缓存）
+    static LastFg := 0                      ; 最近一次前台顶层窗口
     static Started := false
     static SkipOwn := true                  ; 跳过本进程（自己的 Gui 不派发）
     static MyPid := 0                        ; 自己的 pid（IsOwn 用）
-    static Count := Map()                   ; 每类事件累计收到多少（自检/诊断）
+    static Count := Map()                   ; 每类事件累计进入 Dispatch 的次数
     static Dispatched := 0
     static Delivering := false              ; 重入保护：正在派发订阅者
     static Errors := 0
+    static QueueStats := {enqueued: 0, drained: 0, peak: 0, batches: 0, maxBatch: 0}
     ; v1.7.0：pid→进程名 的缓存搬到 WindowIdentity（避免两份缓存）
+
+    static NewQueueStats() {
+        return {enqueued: 0, drained: 0, peak: 0, batches: 0, maxBatch: 0}
+    }
+
+    static ResetQueueStats() {
+        Events.QueueStats := Events.NewQueueStats()
+    }
 
     static Init() {
         if (Events.Name.Count)
@@ -73,6 +86,8 @@ class Events {
     ; On：不过滤（等价 Bind(ev, "*", fn)）。会自动把钩子装起来。
     static On(name, fn) {
         Events.Init()
+        if (!Events.EV.Has(name) && name != "blur")
+            throw ValueError("不支持的窗口事件：" name)
         if (!Events.Started)
             Events.Start()
         if (!Events.Subs.Has(name))
@@ -93,8 +108,8 @@ class Events {
     ; 返回值就是注册进去的那个包装函数，撤销用它：Events.Off(ev, 返回值)
     static Bind(ev, match, fn) {
         Events.Init()
-        if (!Events.Started)
-            Events.Start()
+        if (!Events.EV.Has(ev) && ev != "blur")
+            throw ValueError("不支持的窗口事件：" ev)
         return Events.On(ev, EventSub(Events.Compile(match), fn))
     }
 
@@ -138,7 +153,7 @@ class Events {
 
     ; ---------- 生命周期 ----------
     ; opts（Map，可选）：own=1 连本进程的事件也派发（测试用）；
-    ;                    timer 是 v1.5 的老参数，为兼容吃掉但不再使用
+    ;                    timer 是旧参数，为兼容吃掉但不再使用。
     static Start(opts := "") {
         Events.Init()
         want := Events.SkipOwn
@@ -147,42 +162,46 @@ class Events {
         if (Events.Started) {
             if (want = Events.SkipOwn)
                 return true
-            Events.Stop()                       ; 配置变了：按新配置重装
+            Events.Stop()
         }
         Events.SkipOwn := want
 
         if (!Events.Cb) {
-            ; 清单里的老坑：CallbackCreate 不认裸方法引用，必须 ObjBindMethod
-            ; 注意：这里**不带 "Fast"** —— 带了就是在裸中断里跑托管代码
             Events.CbBind := ObjBindMethod(Events, "HookProc")
             Events.Cb := CallbackCreate(Events.CbBind, "", 7)
         }
 
-        ; WINEVENT_OUTOFCONTEXT(0)：**不**用 WINEVENT_SKIPOWNPROCESS(2)
-        ; 为什么：SKIPOWNPROCESS 会让"切回自己的窗口"这一跳根本不回调，
-        ; LastFg 就停在别人身上 —— 之后再切回同一个窗口会被当成"没变化"，
-        ; 模式就不退了（v1.6 实测：normal 那次能退，第二轮 visual/mouse 全漏）。
-        ; 所以自己的窗口照收，只在派发前用 SkipOwn 过滤。
-        flags := 0
+        ; WINEVENT_OUTOFCONTEXT：不注入目标进程，事件按顺序异步送达。
+        ; idProcess=0、idThread=0：当前桌面上的所有进程/线程。
+        ; 不使用 SKIPOWNPROCESS，因为 LastFg 必须看见切回本进程的那一跳。
         ok := 0
-        for nm, ev in Events.EV {
-            h := DllCall("SetWinEventHook", "UInt", ev, "UInt", ev, "Ptr", 0
-                       , "Ptr", Events.Cb, "UInt", 0, "UInt", 0, "UInt", flags, "Ptr")
+        failedRanges := ""
+        for range in Events.HookRanges {
+            rangeText := "0x" Format("{:X}", range[1]) "–0x" Format("{:X}", range[2])
+            h := DllCall("SetWinEventHook", "UInt", range[1], "UInt", range[2], "Ptr", 0
+                       , "Ptr", Events.Cb, "UInt", 0, "UInt", 0, "UInt", 0, "Ptr")
             if (h) {
                 Events.Hooks.Push(h)
                 ok += 1
             } else {
-                Util.Log("事件钩子安装失败：" nm "（0x" Format("{:X}", ev) "）")
+                failedRanges .= (failedRanges = "" ? "" : "; ") . rangeText
             }
         }
         if (!ok) {
+            Util.LogError("全部顶层窗口事件钩子安装失败：" failedRanges)
             CallbackFree(Events.Cb)
             Events.Cb := 0
+            Events.CbBind := 0
             return false
         }
+        if (failedRanges != "")
+            Util.LogWarn("部分顶层窗口事件钩子安装失败：" failedRanges)
+
         Events.Started := true
-        Util.Log("窗口事件钩子已安装：" ok "/" Events.EV.Count " 类（直接派发，无定时器）"
-               . (Events.SkipOwn ? "，跳过本进程" : "，含本进程"))
+        if (!Events.SnapshotTopWindows())
+            Util.LogWarn("顶层窗口初始快照失败；监听仍可接收后续 CREATE 事件")
+        Util.LogInfo("顶层窗口生命周期钩子已安装：" ok "/" Events.HookRanges.Length
+               . " 个事件范围（7 类事件，" (Events.SkipOwn ? "跳过本进程" : "含本进程") "）")
         return true
     }
 
@@ -193,58 +212,106 @@ class Events {
             DllCall("UnhookWinEvent", "Ptr", h)
         Events.Hooks := []
         Events.Inbox := []
+        Events.TopWindows := Map()
         Events.Started := false
         Events.LastFg := 0
         if (Events.Cb) {
             CallbackFree(Events.Cb)
             Events.Cb := 0
+            Events.CbBind := 0
         }
-        Util.Log("窗口事件钩子已卸载")
+        Util.LogInfo("顶层窗口生命周期钩子已卸载")
     }
 
-    ; ---------- 钩子回调（AHK 线程，直接派发） ----------
+    ; 枚举当前桌面的顶层窗口（EnumWindows 不枚举 WS_CHILD 子窗口）。
+    ; 这份快照用于识别监听启动前已存在、之后才销毁的窗口。
+    static SnapshotTopWindows() {
+        cbBind := ObjBindMethod(Events, "EnumWindowProc")
+        cb := CallbackCreate(cbBind, "", 2)
+        if (!cb)
+            return false
+        try {
+            return DllCall("EnumWindows", "Ptr", cb, "Ptr", 0, "Int") != 0
+        } finally {
+            CallbackFree(cb)
+        }
+    }
+
+    static EnumWindowProc(hwnd, lParam) {
+        try {
+            Events.RememberTop(hwnd)
+        } catch {
+            ; 枚举回调不能让异常穿过 Win32 边界。
+        }
+        return 1
+    }
+
+    ; 只有 GA_ROOT 等于自身的 HWND 才属于顶层窗口。
+    ; 对销毁事件不能依赖本函数：销毁回调时 HWND 可能已经失效。
+    static RememberTop(hwnd) {
+        if (!hwnd || !DllCall("IsWindow", "Ptr", hwnd, "Int"))
+            return false
+        root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr") ; GA_ROOT
+        if (root != hwnd)
+            return false
+        pid := 0
+        DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "UInt*", &pid, "UInt")
+        Events.TopWindows[hwnd] := pid
+        return true
+    }
+
+    ; ---------- WinEvent 回调 ----------
     static HookProc(hHook, ev, hwnd, idObject, idChild, idThread, dwTime) {
         try {
-            if (!hwnd)
+            if (!hwnd || idObject != 0 || idChild != 0)
                 return
+
             nm := Events.Name.Has(ev) ? Events.Name[ev] : ""
             if (nm = "")
                 return
 
-            ; 控件级：只认 EVENT_OBJECT_FOCUS；其它事件一律只要窗口本身
-            if (nm = "objectfocus") {
-                ; idObject/idChild 是无符号传进来的，OBJID_CLIENT = -4 会变成 0xFFFFFFFC
-                obj := idObject > 0x7FFFFFFF ? idObject - 0x100000000 : idObject
-                e2 := EvRec(nm, hwnd, 0, dwTime)
-                e2["obj"] := obj
-                e2["child"] := idChild
-                Events.Deliver(e2)
-                return
+            ; DESTROY 优先使用缓存：此时 HWND 可能已失效，不能再做 GetAncestor。
+            ; 其他事件重新核验 GA_ROOT，避免 HWND 被 SetParent 改成子窗口后继续误报。
+            if (nm = "destroy") {
+                if (Events.TopWindows.Has(hwnd)) {
+                    pid := Events.TopWindows[hwnd]
+                } else {
+                    if (!Events.RememberTop(hwnd))
+                        return
+                    pid := Events.TopWindows[hwnd]
+                }
+                Events.TopWindows.Delete(hwnd)
+            } else {
+                if (!Events.RememberTop(hwnd))
+                    return
+                pid := Events.TopWindows[hwnd]
             }
-            if (idObject != 0 || idChild != 0)
-                return
 
             if (nm = "focus") {
                 if (hwnd = Events.LastFg)
                     return
                 old := Events.LastFg
-                Events.LastFg := hwnd          ; 自己的窗口也照样记基准，只是不派发
-                if (Events.SkipOwn && Events.IsOwn(hwnd))
+                Events.LastFg := hwnd          ; 自己的窗口也更新基准，只是不派发
+                if (Events.SkipOwn && Events.IsOwn(hwnd, pid))
                     return
-                ; 前台变了 = 旧窗口失焦 + 新窗口聚焦，一次给订阅者两条
-                Events.Deliver(EvRec("blur",  old,  hwnd, dwTime))
-                Events.Deliver(EvRec("focus", hwnd, old,  dwTime))
+                ; 前台变化 = 旧窗口失焦 + 新窗口聚焦，保持原有事件契约。
+                Events.Deliver(EvRec("blur", old, hwnd, dwTime))
+                Events.Deliver(EvRec("focus", hwnd, old, dwTime))
                 return
             }
-            if (Events.SkipOwn && Events.IsOwn(hwnd))
-                return
+
             if (nm = "destroy" && hwnd = Events.LastFg) {
-                Events.Deliver(EvRec("blur", hwnd, 0, dwTime))
+                if (!Events.SkipOwn || !Events.IsOwn(hwnd, pid))
+                    Events.Deliver(EvRec("blur", hwnd, 0, dwTime))
                 Events.LastFg := 0
             }
+
+            if (Events.SkipOwn && Events.IsOwn(hwnd, pid))
+                return
             Events.Deliver(EvRec(nm, hwnd, 0, dwTime))
-        } catch {
-            ; 回调里绝不能抛
+        } catch as err {
+            Events.Errors += 1
+            try Util.LogError("WinEvent 回调边界异常：" err.Message " @ " err.Stack)
         }
     }
 
@@ -252,13 +319,24 @@ class Events {
     static Deliver(e) {
         if (Events.Delivering) {
             Events.Inbox.Push(e)
+            Events.QueueStats.enqueued += 1
+            if (Events.Inbox.Length > Events.QueueStats.peak)
+                Events.QueueStats.peak := Events.Inbox.Length
             return
         }
         Events.Delivering := true
         try {
             Events.Dispatch(e)
-            while (Events.Inbox.Length)
-                Events.Dispatch(Events.Inbox.RemoveAt(1))
+            while (Events.Inbox.Length) {
+                batch := Events.Inbox
+                Events.Inbox := []
+                Events.QueueStats.batches += 1
+                Events.QueueStats.drained += batch.Length
+                if (batch.Length > Events.QueueStats.maxBatch)
+                    Events.QueueStats.maxBatch := batch.Length
+                for queued in batch
+                    Events.Dispatch(queued)
+            }
         } finally
             Events.Delivering := false
     }
@@ -275,11 +353,23 @@ class Events {
             try fn(e)
             catch as err {
                 Events.Errors += 1
-                who := ""
-                try who := (IsObject(fn) && fn.HasProp("Fn")) ? fn.Fn.Name : Type(fn)
-                try Util.Log("事件订阅者异常（" nm "）：" err.Message " ［" who "］ @ " err.Stack)
+                who := Events.SubscriberName(fn)
+                try Util.LogError("事件订阅者异常（" nm "）：" err.Message " ［" who "］ @ " err.Stack)
             }
         }
+    }
+
+    static SubscriberName(fn) {
+        try {
+            if (IsObject(fn) && fn.HasProp("Fn") && IsObject(fn.Fn)) {
+                if (fn.Fn.HasProp("Name"))
+                    return fn.Fn.Name
+                return Type(fn.Fn)
+            }
+            if (IsObject(fn) && fn.HasProp("Name"))
+                return fn.Name
+        }
+        return Type(fn)
     }
 
     ; ---------- 工具 ----------
@@ -304,22 +394,27 @@ class Events {
         return ""
     }
 
-    ; 工具：这个窗口是不是本进程的（跳过本进程时用）
-    static IsOwn(hwnd) {
-        if (!hwnd)
-            return false
+    ; 工具：判断窗口是否属于本进程。优先使用缓存 PID，兼容 DESTROY 时 HWND 失效。
+    static IsOwn(hwnd, pidHint := 0) {
         if (!Events.MyPid)
             Events.MyPid := DllCall("GetCurrentProcessId", "UInt")
-        try return (WinGetPID(hwnd) = Events.MyPid)
-        catch
+        if (pidHint)
+            return pidHint = Events.MyPid
+        if (!hwnd)
             return false
+        pid := 0
+        DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "UInt*", &pid, "UInt")
+        return pid != 0 && pid = Events.MyPid
     }
 
     static Foreground() => DllCall("GetForegroundWindow", "Ptr")
 
     ; 诊断用：一行摘要
     static Stats() {
+        q := Events.QueueStats
         s := "事件 派发 " Events.Dispatched " / 待派 " Events.Inbox.Length
+            . " / 重入入队 " q.enqueued " / 排空 " q.drained
+            . " / 峰值 " q.peak " / 批次 " q.batches
         for nm, c in Events.Count
             s .= " / " nm "=" c
         if (Events.Errors)
@@ -344,10 +439,9 @@ class EventSub {
     }
 }
 
-; 事件负载。既能点取（e.info.name / e.hwnd），也能下标（e["info"]），
-; 还能 e.Has("obj")（objectfocus 这类只偶尔出现的字段扔进 Ext）。
-; 为什么非要做这层：v2.0.26 里 Map 上点一个不存在的键会直接抛错，
-; 不 catch 的话连 /ErrorStdOut 都不认，进程就那么挂着 —— 见踩坑清单第 47 条。
+; 事件负载。既能点取（e.info.name / e.hwnd），也能下标（e["info"]）。
+; 为什么保留这层：v2.0.26 里 Map 上点一个不存在的键会直接抛错；
+; 统一封装后，订阅方无需区分 Map 和对象属性。
 class EvRec {
     static Known := ["event", "hwnd", "old", "time", "info"]
 

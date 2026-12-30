@@ -1,123 +1,342 @@
+#Requires AutoHotkey v2.0
+
 ; ============================================================
-; modules/WtMark.ahk —— normal / visual ↔ Windows Terminal 的 mark 模式联动
+; WtMark —— Windows Terminal 的轻量 mark / wt_visual 桥接
 ;
-; 需求（用户口径）：在 Windows Terminal 里按 Ctrl+[ 进 normal 时，
-; 顺手给 WT 发一个 Ctrl+Shift+M，让它的 mark mode（键盘选区）也亮起来，
-; 这样 normal 的移动/选区才真的落在 WT 的选区上；退出 vim 层时再发一次关掉。
+; T7 第二版（2026-12-28）：
+;   * 不再维护合成 RShift 租约，避免长按/切窗/强杀后的 Shift 生命周期问题。
+;   * 只围绕 base / normal 两个宿主模式：进入 WT normal 时用 Ctrl+Shift+M
+;     打开 WT 自带 mark；主动退回 base 时再发一次同一快捷键关闭。
+;   * v/V 由 Vim 重载到独立的 wt_visual 模式；该模式只提供最基础的
+;     hjkl 扩展选择、数字 count、y 复制、Esc 折叠回 normal。
 ;
-; v1.6.1 修的两个 bug：
-;   1) normal → visual 时 mark 模式被关掉了。原因：钩子挂在 "normal" 的
-;      Leave 上，而 visual 是从 normal 出去的，`Modes.To` 一定会先派发
-;      normal.leave（ctx.to = "visual"）。于是 V 一按，mark 就关了，
-;      后面 Shift+Home/End 在普通终端里不选区 → y 复制不到东西。
-;      改法：钩子挂 On("*").Enter，只看 ctx.to——只要目标模式是
-;      normal 或 visual 就算"要 mark"，normal↔visual 之间不动它。
-;   2) 切窗口退出模式时，前台已经不是 WT 了，这时再发 ^+M 会打进别人窗口。
-;      改法：先比 WinExist("A") 与当初武装的 hwnd，不是 WT 就只记 Stale，
-;      等下次 WT 拿到焦点时（Events.Bind("focus", …)）再补一次关闭。
-;
-; 关闭：config.ini  [Vim] MarkMode=0
-; 换程序 / 换键：[Vim] MarkModeExe=WindowsTerminal.exe  MarkModeKey=^+M
+; 这里发送的是“每次移动自带 Shift”的离散按键，不长期按住 Shift；
+; 因此不存在需要在异常退出时补抬 RShift 的问题。
 ; ============================================================
 
 class WtMark {
-    static Armed := false          ; WT 的 mark 模式是否由我们打开着（幂等用）
-    static Hwnd := 0               ; 武装时那个 WT 窗口
-    static Stale := false          ; mark 还开着，但我们已经切走、没机会关
     static Enabled := true
+    static VisualKeysEnabled := true
     static Exe := "WindowsTerminal.exe"
-    static Key := "^+M"            ; WT 默认 toggleMarkMode = Ctrl+Shift+M
+    static Key := "^+m"
+    static VisualMode := "wt_visual"
+
+    ; WT mark 开关状态只按根窗口记录；Armed=true 表示本模块最近一次发送过打开序列。
+    static Armed := false
+    static Hwnd := 0
+    static VisualHwnd := 0
+    static CountText := ""
+    static Binds := 0
+
+    ; 离线测试接缝：生产路径全部走真实窗口/SendInput/Sleep。
+    static Sender := 0
+    static ForegroundReader := 0
+    static RootReader := 0
+    static WindowChecker := 0
+    static IdentityReader := 0
+    static Waiter := 0
 
     static Declare() {
         WtMark.Enabled := Config.Bool("Vim", "MarkMode", 1)
-        if (!WtMark.Enabled)
-            return
-        WtMark.Exe := Config.Get("Vim", "MarkModeExe", WtMark.Exe)
-        WtMark.Key := Config.Get("Vim", "MarkModeKey", WtMark.Key)
+        WtMark.Exe := Config.Get("Vim", "MarkModeExe", "WindowsTerminal.exe")
+        WtMark.Key := Config.Get("Vim", "MarkModeKey", "^+m")
+        ; 旧配置名 MarkRShift 保留为“是否接管 WT visual 按键”的回滚开关；
+        ; 新实现已经不再注入/持有 RShift。
+        WtMark.VisualKeysEnabled := Config.Bool("Vim", "MarkVisualKeys"
+            , Config.Bool("Vim", "MarkRShift", 1))
 
-        ; 只看"切换之后是什么模式"，normal 与 visual 都算要 mark
-        Modes.On("*").Enter((c) => WtMark.Sync(c))
-        ; 切走时没能关掉的，回到那个 WT 窗口再收尾
-        Events.Bind("focus", WtMark.Exe, (e) => WtMark.OnFocus(e))
-        ; 正常退出 / 重载脚本时把 mark 还回去，别留给下一个进程去猜
-        OnExit(WtMark.Shutdown)
+        WtMark.RegisterMode()
+        WtMark.RegisterKeys()
+
+        ; Vim 只依赖可选传输层的 Begin(kind)；进入 wt_visual 后由本模块自己的 KB 接管。
+        try Vim.MarkTransport := WtMark
+
+        ; T7.A 示例：如果确认 WT 中不需要这些全局模式，可在本模块 Declare 中打开：
+        Modes.DisableFor(WtMark.Exe, ["mouse", "hint", "visual"])
+        ; 若连通用 visual 也禁止，可加入 "visual"；wt_visual 是独立自定义模式，不受影响。
     }
 
-    ; 退出钩子：mark 还开着、WT 还在前台就关掉。
-    ; 注意 Stop-Process/崩溃走不到这里，那种情况 mark 会留在 WT 里（已知限制）。
-    static Shutdown(*) {
-        if (WtMark.Armed && WtMark.Hwnd && WinExist("A") = WtMark.Hwnd) {
-            WtMark.Armed := false
-            Util.SendEx(WtMark.Key)
+    static RegisterMode() {
+        Modes.Allow(WtMark.VisualMode)
+        Modes.Keep(WtMark.VisualMode, false)
+
+        Modes.On("normal").Enter((c) => WtMark.OnNormalEnter(c))
+        Modes.On("base").Enter((c) => WtMark.OnBaseEnter(c))
+        Modes.On(WtMark.VisualMode).Leave((c) => WtMark.OnVisualLeave(c))
+    }
+
+    static KeyTable() {
+        ; KB.Bind 只枚举普通对象的 OwnProps；AHK v2 普通对象不能用 obj[dynamicName]
+        ; 这种 Map 下标写法动态加属性，必须 SetOwnProp。
+        keys := {
+            h: {key: "h", desc: "WT visual：向左扩展选择", fn: (*) => WtMark.Move("h")},
+            j: {key: "j", desc: "WT visual：向下扩展选择", fn: (*) => WtMark.Move("j")},
+            k: {key: "k", desc: "WT visual：向上扩展选择", fn: (*) => WtMark.Move("k")},
+            l: {key: "l", desc: "WT visual：向右扩展选择", fn: (*) => WtMark.Move("l")},
+            y: {key: "y", desc: "WT visual：Enter 复制并回 normal", fn: (*) => WtMark.Yank()},
+            cancel: {key: "Esc", desc: "WT visual：折叠选区并回 normal", fn: (*) => WtMark.Cancel()}
         }
+
+        loop 9 {
+            digit := A_Index
+            keys.DefineProp("count" digit, {Value: {
+                key: String(digit),
+                desc: "WT visual：count 前缀 " digit,
+                fn: (*) => WtMark.PressDigit(digit)
+            }})
+        }
+        keys.DefineProp("count0", {Value: {
+            key: "0",
+            desc: "WT visual：count 前缀 0",
+            fn: (*) => WtMark.PressDigit(0)
+        }})
+        return keys
+    }
+
+    static RegisterKeys() {
+        keys := WtMark.KeyTable()
+
+        WtMark.Binds := KB.Bind("wtmark.visual", {
+            mode: WtMark.VisualMode,
+            app: WtMark.Exe
+        }, keys)
+    }
+
+    ; ---------- 窗口判定 / IO 接缝 ----------
+
+    static Foreground() {
+        if (WtMark.ForegroundReader)
+            return WtMark.ForegroundReader.Call()
+        try return WinExist("A")
         return 0
     }
 
-    static Wanted(mode) => (mode = "normal" || mode = "visual")
+    static Root(hwnd := 0) {
+        if (!hwnd)
+            hwnd := WtMark.Foreground()
+        if (!hwnd)
+            return 0
+        if (WtMark.RootReader)
+            return WtMark.RootReader.Call(hwnd)
+        try return Modes.Root(hwnd)
+        return hwnd
+    }
 
-    ; 每次模式切换都会走到这里（ctx.to 是切换后的模式）
-    static Sync(c) {
-        if (WtMark.Wanted(c.to) && c.name = WtMark.Exe) {
-            if (WtMark.Armed)                 ; 已经开着（normal ↔ visual 之间不动它）
-                return
-            WtMark.Armed := true
-            WtMark.Hwnd := c.hwnd
-            WtMark.Stale := false
-            ; A1：SendEx + 120ms 等待不在模式切换同步段里做，走异步槽补发
-            Async.Post(() => WtMark.ToggleMark(true), "wtmark")
-            return
-        }
+    static IsWt(hwnd) {
+        if (!WtMark.Enabled || !hwnd)
+            return false
+        if (WtMark.WindowChecker)
+            return !!WtMark.WindowChecker.Call(hwnd)
+        try return AppMatcher.Hit(WtMark.Exe, hwnd)
+        return false
+    }
+
+    static PolicyTarget(root) {
+        if (WtMark.IdentityReader)
+            return WtMark.IdentityReader.Call(root)
+        return root
+    }
+
+    static ForegroundRoot() => WtMark.Root(WtMark.Foreground())
+
+    static Send(keys) {
+        if (WtMark.Sender)
+            return WtMark.Sender.Call(keys)
+        if (App.DryRun)
+            return 0
+        try SendInput(keys)
+        catch as e
+            Util.LogWarn("WtMark 发送按键失败：" e.Message)
+    }
+
+    static Wait(ms) {
+        if (WtMark.Waiter)
+            return WtMark.Waiter.Call(ms)
+        if (App.DryRun)
+            return 0
+        Sleep(ms)
+    }
+
+    ; ---------- normal <-> WT mark 开关 ----------
+
+    static OnNormalEnter(c := 0) {
+        if (!WtMark.Enabled)
+            return false
+        h := Modes.Field(c, "hwnd")
+        if (!h)
+            h := WtMark.ForegroundRoot()
+        return WtMark.Arm(h, "normal-enter")
+    }
+
+    static OnBaseEnter(c := 0) {
         if (!WtMark.Armed)
-            return
-        if (WinExist("A") = WtMark.Hwnd) {    ; WT 还在前台 → 直接关
+            return false
+        reason := Modes.Field(c, "reason")
+        ; 切焦时不能把 Ctrl+Shift+M 发给新窗口；旧 WT 的 mark 状态保留到下次回到该窗口。
+        if (reason = "focus") {
             WtMark.Armed := false
-            WtMark.Stale := false
-            Async.Post(() => WtMark.ToggleMark(false), "wtmark")
-            Util.Log("关闭 " WtMark.Exe " 的 mark 模式（" WtMark.Key "）")
-        } else {                              ; 已经切走了，别把 ^+M 打进别人窗口
-            WtMark.Stale := true
-            Util.Log("已离开 " WtMark.Exe "，mark 模式等回到该窗口时再关")
+            WtMark.Hwnd := 0
+            return true
         }
+        return WtMark.Disarm("base-enter")
     }
 
-    ; 异步补发 mark 模式开/关。open=true 为点亮，false 为熄灭。
-    static ToggleMark(open) {
-        Util.SendEx(WtMark.Key)
-        Sleep(120)                            ; 等 WT 把 mark 模式点亮再往下走
-        if (open)
-            Util.Log("打开 " WtMark.Exe " 的 mark 模式（" WtMark.Key "）")
-    }
-
-    ; WT 重新拿到焦点：上一次没关掉的 mark 现在补关
-    static OnFocus(e) {
-        if (!WtMark.Stale || !WtMark.Armed)
-            return
-        if (WtMark.Wanted(Modes.Current))
-            return
-        if (WtMark.Hwnd && Modes.Field(e, "hwnd") && Modes.Field(e, "hwnd") != WtMark.Hwnd)
-            return
-        WtMark.Armed := false
-        WtMark.Stale := false
-        Util.SendEx(WtMark.Key)
-        Util.Log("回到 " WtMark.Exe "，补关 mark 模式（" WtMark.Key "）")
-    }
-
-    ; 供 Vim 的 y / x / Y 调用：当前前台就是被武装的 WT 时，
-    ; 用 mark 模式自己的 **Enter = 复制选区**（Ctrl+C 在 mark 模式里只会把
-    ; 剪贴板写成空串，这就是"WT 里 y 复制不出东西"的直接原因）。
-    ; 复制完 Enter 会顺手退出 mark 模式，所以这里再补一次 ^+M 把光标还给 normal。
-    ; 返回 true = 已经处理完，调用方别再发 ^c。
-    static Copy() {
-        if (!WtMark.Armed || !WtMark.Hwnd)
+    static Arm(hwnd := 0, reason := "arm") {
+        if (!WtMark.Enabled)
             return false
-        if (WinExist("A") != WtMark.Hwnd)
+        root := WtMark.Root(hwnd)
+        if (!WtMark.IsWt(root))
             return false
-        Send("{Enter}")
-        Sleep(70)
-        Util.SendEx(WtMark.Key)
-        Util.Log("WT mark 模式：Enter 复制选区，并重新点亮 mark")
+        if (WtMark.Armed && WtMark.Hwnd = root)
+            return false
+
+        WtMark.Hwnd := root
+        WtMark.Armed := true
+        WtMark.Send(WtMark.Key)
+        try Util.LogDebug("WtMark 打开 WT mark：" reason " hwnd=" root)
         return true
     }
+
+    static Disarm(reason := "disarm") {
+        if (!WtMark.Armed)
+            return false
+        oldHwnd := WtMark.Hwnd
+        fgRoot := WtMark.ForegroundRoot()
+
+        ; 只有目标 WT 仍在前台时才发送 toggle，避免热键落入其他应用。
+        if (oldHwnd && fgRoot = oldHwnd && WtMark.IsWt(oldHwnd))
+            WtMark.Send(WtMark.Key)
+
+        WtMark.Armed := false
+        WtMark.Hwnd := 0
+        try Util.LogDebug("WtMark 关闭 WT mark：" reason " hwnd=" oldHwnd)
+        return true
+    }
+
+    static OnDestroy(c := 0) {
+        ; 窗口销毁事件会带 ctx；当前 WT 状态只有一个根窗口，直接清空即可。
+        WtMark.Armed := false
+        WtMark.Hwnd := 0
+        WtMark.VisualHwnd := 0
+        WtMark.ClearCount()
+    }
+
+    ; ---------- wt_visual ----------
+
+    ; Vim.MarkBegin 的入口。kind="char" | "line"。
+    static Begin(kind := "char") {
+        if (!WtMark.Enabled || !WtMark.VisualKeysEnabled)
+            return false
+        if (Modes.Current != "normal")
+            return false
+
+        root := WtMark.ForegroundRoot()
+        if (!WtMark.IsWt(root))
+            return false
+        if (!Modes.CanEnter(WtMark.VisualMode, WtMark.PolicyTarget(root)))
+            return false
+
+        WtMark.VisualHwnd := root
+        WtMark.ClearCount()
+
+        ; V 是行选近似：先到行首，再 Shift+End。WT 按终端逻辑行处理，
+        ; 自动换行的视觉行与真实换行语义仍可能不同。
+        if (kind = "line") {
+            WtMark.Send("{Home}")
+            WtMark.Send("+{End}")
+        }
+
+        if (!Modes.To(WtMark.VisualMode, "vim-" kind)) {
+            WtMark.VisualHwnd := 0
+            return false
+        }
+        try ModeBar.Show(WtMark.VisualMode)
+        return true
+    }
+
+    static OwnsVisual() {
+        if (Modes.Current != WtMark.VisualMode || !WtMark.VisualHwnd)
+            return false
+        return WtMark.ForegroundRoot() = WtMark.VisualHwnd
+            && WtMark.IsWt(WtMark.VisualHwnd)
+    }
+
+    static PressDigit(digit) {
+        if (StrLen(WtMark.CountText) >= 4)
+            return
+        WtMark.CountText .= String(digit)
+    }
+
+    static TakeCount() {
+        n := WtMark.CountText = "" ? 1 : Integer(WtMark.CountText)
+        WtMark.ClearCount()
+        return Max(1, n)
+    }
+
+    static ClearCount() {
+        WtMark.CountText := ""
+    }
+
+    static Move(direction) {
+        if (!WtMark.OwnsVisual())
+            return false
+
+        keyMap := Map(
+            "h", "{Left}",
+            "j", "{Down}",
+            "k", "{Up}",
+            "l", "{Right}"
+        )
+        if (!keyMap.Has(direction))
+            return false
+
+        spec := keyMap[direction]
+        count := WtMark.TakeCount()
+        loop count
+            WtMark.Send("{Blind}+" spec)
+        return true
+    }
+
+    static Yank() {
+        if (!WtMark.OwnsVisual())
+            return false
+
+        hwnd := WtMark.VisualHwnd
+        WtMark.ClearCount()
+
+        ; WT mark 中 Enter 复制选区；复制后 WT 可能退出 mark，稍等再补一次打开序列，
+        ; 使脚本 normal 阶段与 WT mark 状态保持一致。
+        WtMark.Send("{Enter}")
+        WtMark.ExitToNormal("wt-yank")
+        WtMark.Wait(60)
+
+        WtMark.Hwnd := hwnd
+        WtMark.Armed := true
+        WtMark.Send(WtMark.Key)
+        return true
+    }
+
+    static Cancel() {
+        if (!WtMark.OwnsVisual())
+            return false
+
+        WtMark.ClearCount()
+        ; 不带 Shift 的方向键会折叠 WT 选区；不主动切换 WT mark 开关。
+        WtMark.Send("{Blind}{Right}")
+        WtMark.ExitToNormal("wt-esc")
+        return true
+    }
+
+    static ExitToNormal(reason) {
+        if (Modes.Current = WtMark.VisualMode)
+            Modes.To("normal", reason)
+        try ModeBar.Show("normal")
+    }
+
+    static OnVisualLeave(c := 0) {
+        WtMark.VisualHwnd := 0
+        WtMark.ClearCount()
+    }
 }
-; v1.7.0：自注册（Core 不再手写 Declare 清单）
+
 Modules.Register(WtMark)

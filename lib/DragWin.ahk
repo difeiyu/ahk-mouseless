@@ -16,6 +16,9 @@
 ;   策略参数，而不是把 tools 里那份代码再抄一遍。
 ; ============================================================
 
+; 偏移/目标坐标/软边界等纯几何由 native_runtime.dll 计算；本类只保留窗口 API。
+#Include NativeRuntime.ahk
+
 class DragWin {
     static Active := 0        ; 正在拖的窗口 hwnd（0 = 没在拖）
     static OffX := 0          ; 抓住时光标相对窗口左上角的偏移
@@ -25,6 +28,7 @@ class DragWin {
     static Moves := 0         ; 本次拖拽实际 SetWindowPos 了多少次（测试断言用）
     static LastX := -2147483647   ; 上一帧已经挪到的左上角（哨兵值 = 强制第一帧真的挪）
     static LastY := -2147483647
+    static NativeWarned := Map()  ; 按几何操作类别去重 FFI 失败日志
     static Trace := false     ; [Mouse] DragTrace=1：每帧写 drag-trace.log（查"窗口抖动"用）
 
     ; ---------- 光标位置：只用 DllCall，不用 MouseGetPos ----------
@@ -70,11 +74,10 @@ class DragWin {
         try WinGetPos(&ax, &ay, , , "ahk_id " h)
         act := ""
         try act := WinGetClass("ahk_id " WinActive("A"))
-        try FileAppend(A_TickCount "`tcursor=" mx "," my
+        Util.WriteTrace("drag-trace.log", A_TickCount "`tcursor=" mx "," my
                      . "`tcoord=" A_CoordModeMouse "`tactive=" act
                      . "`tcalc=" x "," y "`tactual=" ax "," ay "`toff=" DragWin.OffX "," DragWin.OffY
-                     . "`tgap=" Round(DragWin.LastGap, 2) "`tmove=" Round(DragWin.LastMove, 2) "`n"
-                     , Paths.Log("drag-trace.log"), "UTF-8")
+                     . "`tgap=" Round(DragWin.LastGap, 2) "`tmove=" Round(DragWin.LastMove, 2) "`n")
     }
 
     ; 切换：没拖就开始，正在拖就放下
@@ -128,8 +131,13 @@ class DragWin {
         p := DragWin.Cursor()
         mx := p.X, my := p.Y
 
-        DragWin.OffX := mx - x
-        DragWin.OffY := my - y
+        off := NativeRuntime.DragOffset(mx, my, x, y)
+        if (off = "") {
+            Util.LogWarn("DragWin 原生抓取偏移不可用：" NativeRuntime.Err)
+            return false
+        }
+        DragWin.OffX := off[1]
+        DragWin.OffY := off[2]
         DragWin.Saved := {x: x, y: y, w: w, h: h}
         DragWin.Active := hwnd
         DragWin.Moves := 0
@@ -141,13 +149,12 @@ class DragWin {
         DragWin.Trace := Config.Bool("Mouse", "DragTrace", 0)
         if (DragWin.Trace) {
             try FileDelete(Paths.Log("drag-trace.log"))
-            FileAppend("begin hwnd=" hwnd " win=" x "," y " cursor=" mx "," my
+            Util.WriteTrace("drag-trace.log", "begin hwnd=" hwnd " win=" x "," y " cursor=" mx "," my
                      . " off=" DragWin.OffX "," DragWin.OffY
-                     . " coord=" A_CoordModeMouse "`n"
-                     , Paths.Log("drag-trace.log"), "UTF-8")
+                     . " coord=" A_CoordModeMouse "`n")
         }
 
-        Util.Log("开始搬窗口 " hwnd "（" w "x" h "，偏移 " DragWin.OffX "," DragWin.OffY "）")
+        Util.LogInfo("开始搬窗口 " hwnd "（" w "x" h "，偏移 " DragWin.OffX "," DragWin.OffY "）")
         Util.Tip("开始搬窗口", 1600)
         return true
     }
@@ -167,8 +174,13 @@ class DragWin {
         DragWin.LastTS := t0
         p := DragWin.Cursor()
         mx := p.X, my := p.Y
-        x := mx - DragWin.OffX
-        y := my - DragWin.OffY
+        target := NativeRuntime.DragTarget(mx, my, DragWin.OffX, DragWin.OffY)
+        if (target = "") {
+            DragWin.WarnNative("target")
+            return
+        }
+        x := target[1]
+        y := target[2]
         ; 别让窗口整块跑到屏幕外（至少留 80px 的标题条能抓回来）
         b := DragWin.Bounds(x, y)
         if (x != b.X || y != b.Y) {
@@ -213,9 +225,12 @@ class DragWin {
         if !WinExist("ahk_id " h)
             return false
         p := DragWin.Cursor()
-        x := p.X - DragWin.OffX
-        y := p.Y - DragWin.OffY
-        b := DragWin.Bounds(x, y)
+        target := NativeRuntime.DragTarget(p.X, p.Y, DragWin.OffX, DragWin.OffY)
+        if (target = "") {
+            DragWin.WarnNative("sync-target")
+            return false
+        }
+        b := DragWin.Bounds(target[1], target[2])
         ok := DllCall("SetWindowPos", "Ptr", h, "Ptr", 0
                     , "Int", b.X, "Int", b.Y, "Int", 0, "Int", 0
                     , "UInt", 0x0001 | 0x0004 | 0x0010, "Ptr")
@@ -226,7 +241,7 @@ class DragWin {
         return ok
     }
 
-    ; 把左上角限制在"虚拟屏幕 + 80px 余量"内
+    ; 把左上角限制在"虚拟屏幕 + 80px 余量"内；系统度量仍是 Win32 层，钳制由 Rust 计算。
     static Bounds(x, y) {
         vx := DllCall("GetSystemMetrics", "Int", 76, "Int")     ; SM_XVIRTUALSCREEN
         vy := DllCall("GetSystemMetrics", "Int", 77, "Int")     ; SM_YVIRTUALSCREEN
@@ -234,13 +249,21 @@ class DragWin {
         vh := DllCall("GetSystemMetrics", "Int", 79, "Int")     ; SM_CYVIRTUALSCREEN
         if (!vw || !vh)
             return {X: x, Y: y}
-        keep := 80
-        nx := DragWin.Clamp(x, vx - keep, vx + vw - keep)
-        ny := DragWin.Clamp(y, vy, vy + vh - keep)
-        return {X: nx, Y: ny}
+
+        c := NativeRuntime.DragClamp(x, y, vx, vy, vw, vh, 80)
+        if (c = "") {
+            DragWin.WarnNative("clamp")
+            return {X: x, Y: y}
+        }
+        return {X: c[1], Y: c[2]}
     }
 
-    static Clamp(v, lo, hi) => (v < lo) ? lo : (v > hi ? hi : v)
+    static WarnNative(kind) {
+        if (DragWin.NativeWarned.Has(kind))
+            return
+        DragWin.NativeWarned[kind] := true
+        Util.LogWarn("DragWin 原生几何不可用[" kind "]，本帧跳过窗口移动：" NativeRuntime.Err)
+    }
 
     static End(*) {
         if (!DragWin.Active)
@@ -265,7 +288,7 @@ class DragWin {
         }
 
         if (w > 0 && hh > 0) {
-            Util.Log("放下窗口 " hwnd " 于 " x "," y "（本次移动 " DragWin.Moves " 帧）")
+            Util.LogInfo("放下窗口 " hwnd " 于 " x "," y "（本次移动 " DragWin.Moves " 帧）")
         }
     }
 }

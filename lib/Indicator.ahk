@@ -73,11 +73,11 @@ class Indicator {
         if (FileExist(Indicator.LockFile)) {
             Indicator.RestoreSystem()
             try FileDelete(Indicator.LockFile)
-            Util.Log("指示器：检测到上次未还原的光标，已恢复系统默认")
+            Util.LogWarn("指示器：检测到上次未还原的光标，已恢复系统默认")
         }
         if (Indicator.Use && !FileExist(Indicator.Dir . "\main.cur")) {
             Indicator.Use := false
-            Util.Log("指示器：缺少 " Indicator.Dir "\main.cur，已关闭")
+            Util.LogWarn("指示器：缺少 " Indicator.Dir "\main.cur，已关闭")
         }
     }
 
@@ -242,7 +242,7 @@ class Indicator {
             name := Indicator.Files.Has(Indicator.Cur) ? Indicator.Cur : "main"
             Indicator.Apply(name)
             Indicator.Nudge()
-            Util.Log("指示器：光标句柄已失效，已重注入并刷新")
+            Util.LogWarn("指示器：光标句柄已失效，已重注入并刷新")
             return 1
         }
         ; hidden：三级杠杆，从便宜到重（实测数据见 test\tmp-wake2/3.ahk 的 .out）
@@ -261,7 +261,7 @@ class Indicator {
         DllCall("mouse_event", "UInt", 0x0001, "Int", 1, "Int", 0, "UInt", 0, "UPtr", 0)
         DllCall("mouse_event", "UInt", 0x0001, "Int", -1, "Int", 0, "UInt", 0, "UPtr", 0)
         if (Indicator.Visible()) {                       ; ①就解决了（正常应用都走这条）
-            Util.Log("指示器：光标被隐藏，已唤醒" (reason = "" ? "" : "（" reason "）"))
+            Util.LogDebug("指示器：光标被隐藏，已唤醒" (reason = "" ? "" : "（" reason "）"))
             return 1
         }
         if (Indicator.AttachTries < 1) {                 ; ②只试一次，不跟应用拉锯
@@ -276,12 +276,12 @@ class Indicator {
             }
         }
         if (Indicator.Visible())
-            Util.Log("指示器：光标被隐藏，已唤醒" (reason = "" ? "" : "（" reason "）"))
+            Util.LogDebug("指示器：光标被隐藏，已唤醒" (reason = "" ? "" : "（" reason "）"))
         else {
             ; 应用自己藏、自己也从不放（实测只有这种才救不了）：不再反复试，
             ; 否则每次附着都"亮一帧又消失"，用户看到的是闪烁。
             Indicator.GaveUp := true
-            Util.Log("指示器：光标被窗口自己藏住了，该应用不响应鼠标挪动，放弃强放" (reason = "" ? "" : "（" reason "）"))
+            Util.LogWarn("指示器：光标被窗口自己藏住了，该应用不响应鼠标挪动，放弃强放" (reason = "" ? "" : "（" reason "）"))
         }
         return 1
     }
@@ -357,7 +357,7 @@ class Indicator {
         if (!h) {
             if (!Indicator.Warned) {
                 Indicator.Warned := true
-                Util.Log("指示器：LoadImage 失败 " path)
+                Util.LogWarn("指示器：LoadImage 失败 " path)
             }
             return 0
         }

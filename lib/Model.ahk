@@ -41,7 +41,7 @@ class Model {
             if (Accel.Init(dllFile, ratio, maxSpeed, stopOnRelease))
                 Model.Kind := "dll"
             else
-                try Util.Log("acc_model.dll 载入失败（" Accel.Err "），退回 AHK 模型")
+                try Util.LogWarn("acc_model.dll 载入失败（" Accel.Err "），退回 AHK 模型")
         }
         Model.Configured := true
         return Model.Kind
@@ -51,7 +51,7 @@ class Model {
     static Use(kind) {
         k := StrLower(kind)
         if (k = "dll" && !Accel.Ready) {
-            try Util.Log("Model.Use: DLL 未就绪（" Accel.Err "），忽略")
+            try Util.LogWarn("Model.Use: DLL 未就绪（" Accel.Err "），忽略")
             return Model.Kind
         }
         Model.Kind := (k = "dll") ? "dll" : "ahk"

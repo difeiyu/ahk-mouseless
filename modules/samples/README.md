@@ -10,7 +10,7 @@
 |---|---|---|---|
 | `Scroll.ahk` | `Modes.Allow` / `OnLeave` / `SetResume`、自定义模式名、`ModeBar.Show(state,color)`、`KB.Bind`、`KB.SwallowRest`、`Util.Send` + 指针控制 | `^!s` 进 `scroll`，`j/k/d/u/f/b/g/G` 滚，`Esc` 出 | S1 自定义模式 + 权威滚动 |
 | `AppSwitch.ahk` | `Events.Bind("focus","*",fn)`、`Events.Field`、config 读取、日志 | `^!b` 回上个窗口，`^!t` 跳到终端，`^!F9` 打印历史 | S2 窗口历史 |
-| `ClipStash.ahk` | `ClipWait` + 剪贴板栈、`Util.Log` | `^!c` 压栈、`^!v` 弹栈、`^!F10` 清空 | S3 剪贴板栈 |
+| `ClipStash.ahk` | `ClipWait` + 剪贴板栈、`Util.LogInfo/LogWarn` | `^!c` 压栈、`^!v` 弹栈、`^!F10` 清空 | S3 剪贴板栈 |
 | `FocusLog.ahk` | focus 事件做计时统计、`IniWrite` 抗强杀落盘 | `^!F11` 手动落盘 | S4 停留计时 |
 | `QuickNote.ahk` | `Gui` 新建窗口 + 局部热键 + 文件落盘 | `^!n` 弹窗，`Enter` 保存，`Esc` 关 | S5 速记窗 |
 
@@ -28,7 +28,7 @@ Modes.OnLeave("scroll", (*) => ModeBar.Hide())
 **2. 按进程名订阅窗口事件**
 
 ```ahk
-Events.Bind("focus", "WindowsTerminal.exe", (e) => Util.Log("WT 聚焦了 hwnd=" Events.Field(e, "hwnd")))
+Events.Bind("focus", "WindowsTerminal.exe", (e) => Util.LogInfo("WT 聚焦了 hwnd=" Events.Field(e, "hwnd")))
 Events.Bind("destroy", "*", (e) => Cleanup(Events.Field(e, "hwnd")))
 ```
 

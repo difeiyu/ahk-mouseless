@@ -16,6 +16,8 @@
 ; 落盘在退出、设置台点"保存"、或每 5 分钟一次的定时器里（有 Dirty 才写）。
 ; ============================================================
 
+#Include IniText.ahk
+
 class SwallowLog {
     static File := Paths.Ini("swallow")
     static Master := true            ; 是否真的吞键（纯吞键行是否生效）
@@ -24,7 +26,8 @@ class SwallowLog {
     static Loaded := false
     static Dirty := false
     static TimerOn := false
-    static FlushFn := (*) => SwallowLog.Save()
+    static LastError := ""
+    static FlushFn := (*) => SwallowLog.FlushSafe()
 
     static Init() {
         if (SwallowLog.Loaded)
@@ -32,11 +35,7 @@ class SwallowLog {
         SwallowLog.Loaded := true
         SwallowLog.Master := Config.Bool("Keyboard", "Swallow", 1)
         SwallowLog.Record := Config.Bool("Keyboard", "SwallowLog", 1)
-        if (!FileExist(SwallowLog.File))
-            return
-        ; 自己按 UTF-8 读：IniRead 读不了带 BOM 的文件（写的时候是 UTF-8 带 BOM）
-        txt := ""
-        try txt := FileRead(SwallowLog.File, "UTF-8")
+        txt := IniText.ReadFile(SwallowLog.File)
         for line in StrSplit(txt, "`n") {
             line := Trim(RTrim(line, "`r"))
             if (line = "" || SubStr(line, 1, 1) = ";")
@@ -85,20 +84,48 @@ class SwallowLog {
 
     static Save(*) {
         if (!SwallowLog.Dirty)
-            return 0
+            return true
         txt := "; 吞键记录（模式|键=次数|最近），由 SwallowLog 自动生成`n[Swallow]`n"
         for k, e in SwallowLog.Data
             txt .= k "=" e.n "|" e.last "`n"
-        try FileDelete(SwallowLog.File)
-        try FileAppend(txt, SwallowLog.File, "UTF-8")
+        try {
+            SettingsStore.WriteTextAtomic(SwallowLog.File, txt, "UTF-8")
+        } catch as e {
+            SwallowLog.Dirty := true
+            SwallowLog.LastError := e.Message
+            throw Error("吞键记录写入失败：" e.Message)
+        }
         SwallowLog.Dirty := false
-        return 0                          ; OnExit 回调不能返回非 0（会阻止退出）
+        SwallowLog.LastError := ""
+        return true
+    }
+
+    ; 定时器/退出路径不能让写盘异常变成模态错误或阻止退出；保留 Dirty 等待下次重试。
+    static FlushSafe(*) {
+        try {
+            SwallowLog.Save()
+            return true
+        } catch as e {
+            SwallowLog.Dirty := true
+            SwallowLog.LastError := e.Message
+            try Util.LogWarn("吞键记录落盘失败，将保留 Dirty 待下次重试：" e.Message)
+            return false
+        }
     }
 
     static Clear() {
+        oldData := SwallowLog.Data
         SwallowLog.Data := Map()
         SwallowLog.Dirty := true
-        SwallowLog.Save()
+        try {
+            SwallowLog.Save()
+        } catch as e {
+            ; 写盘失败时保留内存列表，避免设置台显示已清空但磁盘旧记录仍在。
+            SwallowLog.Data := oldData
+            SwallowLog.Dirty := true
+            throw e
+        }
+        return 1
     }
 
     ; 设置台列表用：按次数倒序

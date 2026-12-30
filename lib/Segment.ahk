@@ -14,11 +14,8 @@ class Segment {
     static Version := ""
 
     static Init(path := "") {
-        if (path != "") {
-            if !RegExMatch(path, "i)^[A-Z]:\\|^\\\\")
-                path := Paths.Bin(path)
-            Segment.DllPath := path
-        }
+        if (path != "")
+            Segment.DllPath := Paths.Bin(path)
 
         if (Segment.Ready && Segment.Module && FileExist(Segment.DllPath))
             return true
@@ -42,11 +39,11 @@ class Segment {
             }
 
             Segment.Ready := true
-            Util.Log("Segment DLL 已加载：" Segment.Version)
+            Util.LogInfo("Segment DLL 已加载：" Segment.Version)
             return true
         } catch as e {
             Segment.Ready := false
-            Util.Log("Segment DLL 初始化失败：" e.Message)
+            Util.LogWarn("Segment DLL 初始化失败：" e.Message)
             return false
         }
     }

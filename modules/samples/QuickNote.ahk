@@ -58,7 +58,7 @@ class QuickNote {
         HotIfWinActive("ahk_id " QuickNote.Gui.Hwnd)
         Hotkey("Enter", (*) => QuickNote.Save(), "On")
         HotIfWinActive()
-        Util.Log("打开速记窗")
+        Util.LogInfo("打开速记窗")
     }
 
     static Hide(*) {
@@ -81,10 +81,10 @@ class QuickNote {
             FileAppend("[" FormatTime(, "HH:mm:ss") "] " txt "`n", f, "UTF-8")
             QuickNote.Edit.Value := ""
             QuickNote.Status.Text := "已保存到 " f
-            Util.Log("速记已保存：" StrLen(txt) " 字 → " f)
+            Util.LogInfo("速记已保存：" StrLen(txt) " 字 → " f)
         } catch as err {
             QuickNote.Status.Text := "保存失败：" err.Message
-            Util.Log("速记保存失败：" err.Message)
+            Util.LogError("速记保存失败：" err.Message)
             return
         }
         QuickNote.Hide()

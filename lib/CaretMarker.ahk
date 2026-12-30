@@ -84,6 +84,7 @@ class CaretMarker {
     static Pic := 0                  ; Shape=png 时的 Picture 控件
     static TimerOn := false
     static TimerFn := 0
+    static TickError := {Count: 0, Message: "", LoggedAt: 0, Interval: 5000}
     static State := ""               ; "" / "normal" / "visual"
     static Pos := 0                  ; 最近一次检测结果 {x,y,w,h,method}
     static LastPaint := {x: -99999, y: -99999, w: 0, h: 0, color: "", shape: ""}
@@ -167,7 +168,7 @@ class CaretMarker {
         modes := ""
         for m in CaretMarker.ActiveModes
             modes .= (modes = "" ? "" : ",") m
-        Util.Log("Caret 标记：" (CaretMarker.Enabled ? "已启用" : "已关闭")
+        Util.LogInfo("Caret 标记：" (CaretMarker.Enabled ? "已启用" : "已关闭")
                . "（模式 " modes
                . "，形状 normal=" CaretMarker.Shape "/visual=" CaretMarker.ShapeFor("visual")
                . (CaretMarker.ShapeFor("visual") = "box" || CaretMarker.Shape = "box"
@@ -216,11 +217,11 @@ class CaretMarker {
         CaretMarker.Enabled := !CaretMarker.Enabled
         if (!CaretMarker.Enabled) {
             CaretMarker.Hide()
-            Util.Log("Caret 标记：手动关闭")
+            Util.LogInfo("Caret 标记：手动关闭")
             Util.Tip("Caret 标记：关", 1200)
             return 0
         }
-        Util.Log("Caret 标记：手动打开")
+        Util.LogInfo("Caret 标记：手动打开")
         Util.Tip("Caret 标记：开", 1200)
         if (CaretMarker.Wants(Modes.Current))
             CaretMarker.Show(Modes.Current)
@@ -243,7 +244,8 @@ class CaretMarker {
     }
 
     static OnExit(reason, code) {
-        CaretMarker.Restore()
+        Util.GuardCall(Util.ExitError, "CaretMarker 退出恢复失败"
+                     , (*) => CaretMarker.Restore())
         return 0                 ; 非 0 = 取消退出
     }
 
@@ -254,7 +256,7 @@ class CaretMarker {
         if (CaretMarker.TimerOn || App.DryRun)
             return
         if (!CaretMarker.TimerFn)
-            CaretMarker.TimerFn := ObjBindMethod(CaretMarker, "Tick")
+            CaretMarker.TimerFn := ObjBindMethod(CaretMarker, "SafeTick")
         SetTimer(CaretMarker.TimerFn, CaretMarker.PollMs)
         CaretMarker.TimerOn := true
     }
@@ -264,6 +266,15 @@ class CaretMarker {
             return
         SetTimer(CaretMarker.TimerFn, 0)
         CaretMarker.TimerOn := false
+    }
+
+    ; 周期定时器边界：检测/UIA/GDI 绘制异常不能逃出 25ms 定时器线程弹框。
+    ; 与 Mouse.SafeTick 共用 Util.GuardTimer 的捕获、计数和限流；这里不自动停表，
+    ; 因为下一帧可能由窗口切换/控件变化自行恢复，停表会让插入符标记永久消失。
+    static SafeTick(*) {
+        Util.GuardTimer(CaretMarker.TickError
+            , "CaretMarker.Tick 定时器异常已隔离，未自动停止标记"
+            , (*) => CaretMarker.Tick())
     }
 
     ; 一帧：查位置 → 画；查不到 → 藏
@@ -338,12 +349,12 @@ class CaretMarker {
                 if (!cheap && prefer != m) {
                     CaretMarker.Affinity[key] := m
                     if (CaretMarker.Verbose)
-                        Util.Log("Caret 亲和：" key " → " m)
+                        Util.LogDebug("Caret 亲和：" key " → " m)
                 }
                 if (m != CaretMarker.LastMethod) {
                     CaretMarker.LastMethod := m
                     if (CaretMarker.Verbose)
-                        Util.Log("Caret 检测链：" m "（" key "）")
+                        Util.LogDebug("Caret 检测链：" m "（" key "）")
                 }
                 return r
             }

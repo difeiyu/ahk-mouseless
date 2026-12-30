@@ -25,6 +25,18 @@ class Async {
     static Jobs := []                ; {id, gen, slot, fn}
     static Id := 0
     static TimerOn := false
+    static Stats := {posted: 0, coalesced: 0, executed: 0, staleDropped: 0
+        , errors: 0, pumps: 0, flushes: 0, peakQueued: 0}
+
+    static NewStats() {
+        return {posted: 0, coalesced: 0, executed: 0, staleDropped: 0
+            , errors: 0, pumps: 0, flushes: 0, peakQueued: 0}
+    }
+
+    ; 测试/诊断用：清零生命周期计数，不改变 Jobs/Gen/TimerOn。
+    static ResetStats() {
+        Async.Stats := Async.NewStats()
+    }
 
     ; 进入一次新的模式切换，代次 +1。返回新代次。
     static Bump() {
@@ -41,14 +53,18 @@ class Async {
             return
         }
         Async.Id += 1
+        Async.Stats.posted += 1
         if (slot != "") {
             for i, j in Async.Jobs
                 if (j.slot = slot) {
                     Async.Jobs.RemoveAt(i)
+                    Async.Stats.coalesced += 1
                     break
                 }
         }
         Async.Jobs.Push({id: Async.Id, gen: Async.Gen, slot: slot, fn: fn})
+        if (Async.Jobs.Length > Async.Stats.peakQueued)
+            Async.Stats.peakQueued := Async.Jobs.Length
         Async.Arm()
     }
 
@@ -65,16 +81,22 @@ class Async {
     ; 定时器回调：一次性取完队列再逐条跑；执行中新 Post 进来的下一轮再排。
     static Pump(*) {
         Async.TimerOn := false
+        Async.Stats.pumps += 1
         if (!Async.Jobs.Length)
             return
         jobs := Async.Jobs
         Async.Jobs := []
         for j in jobs {
-            if (j.gen != Async.Gen)        ; 旧代次：任务已过期，丢弃
+            if (j.gen != Async.Gen) {       ; 旧代次：任务已过期，丢弃
+                Async.Stats.staleDropped += 1
                 continue
+            }
+            Async.Stats.executed += 1
             try j.fn.Call()
-            catch as e
-                Util.Log("异步任务异常（slot=" j.slot "）：" e.Message)
+            catch as e {
+                Async.Stats.errors += 1
+                Util.LogError("异步任务异常（slot=" j.slot "）：" e.Message)
+            }
         }
         if (Async.Jobs.Length)
             Async.Arm()
@@ -83,14 +105,20 @@ class Async {
     ; 同步放完队列（测试收尾 / 退出脚本前用）。过期任务同样丢弃。
     static Flush(*) {
         Async.TimerOn := false
+        Async.Stats.flushes += 1
         jobs := Async.Jobs
         Async.Jobs := []
         for j in jobs {
-            if (j.gen != Async.Gen)
+            if (j.gen != Async.Gen) {
+                Async.Stats.staleDropped += 1
                 continue
+            }
+            Async.Stats.executed += 1
             try j.fn.Call()
-            catch as e
-                Util.Log("异步收尾异常：" e.Message)
+            catch as e {
+                Async.Stats.errors += 1
+                Util.LogError("异步收尾异常（slot=" j.slot "）：" e.Message)
+            }
         }
     }
 }

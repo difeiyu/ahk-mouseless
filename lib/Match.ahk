@@ -27,6 +27,44 @@
 ;   未知字段名（例如 {app: "explorer"}）按 name 处理，并允许 Apps 注册别名。
 ; ============================================================
 
+; ---------- 非前台 popup/menu 的键位策略 ----------
+; 内容分类由具体模块（当前为 Clipvim 的 UIA 分类器）负责；Match 层只固化
+; “某类浮层是否允许剪贴板 j/k 导航”的产品边界，避免各模块各自写反条件。
+class PopupKind {
+    static Clipboard := "clipboard"
+    static Ime := "ime"
+    static Emoji := "emoji"
+    static Menu := "menu"
+    static NativeMenu := "native-menu"
+    static ChromiumMenu := "chromium-menu"
+    static Foreign := "foreign"
+    static Unknown := "unknown"
+    static Pending := "pending"
+
+    static Known := Map("clipboard", 1, "ime", 1, "emoji", 1
+        , "menu", 1, "native-menu", 1, "chromium-menu", 1
+        , "foreign", 1, "unknown", 1, "pending", 1)
+
+    static Normalize(kind) {
+        ; pending 是缓存重试窗口内的派生状态，不能作为首次 UIA 分类结果落缓存。
+        if (kind = PopupKind.Pending)
+            return PopupKind.Unknown
+        return PopupKind.Known.Has(kind) ? kind : PopupKind.Unknown
+    }
+
+    ; 当前决策（2026-12-28 用户确认）：仅剪贴板列表接管 j/k。
+    ; unknown/pending 是 XAML/UIA 冷启动期的保守兜底，不等同于通用菜单导航；
+    ; IME、emoji、经典菜单、Chromium 菜单和其他明确外部浮层全部保留原生键位。
+    static AllowsClipboardNavigation(kind, allowUnknownFallback := true) {
+        if (kind = PopupKind.Clipboard)
+            return true
+        if (allowUnknownFallback
+            && (kind = PopupKind.Unknown || kind = PopupKind.Pending))
+            return true
+        return false
+    }
+}
+
 ; ---------- 一个窗口是谁 ----------
 ; 只用 hwnd 说话不可靠（重建就变），只按 exe 说话也不可靠（一个 exe 多个窗口），
 ; 所以这里一次性把能拿到的都记下来，判定/持久化各取所需。
@@ -36,7 +74,31 @@ class WindowIdentity {
 
     ; 返回 Map：hwnd / pid / name / path / class / title / root / exists
     ; root = 顶层宿主窗口（GA_ROOTOWNER）：Edge 的气泡、各种弹出层都归并到主窗
+    ; 非前台弹层解析器：由具体模块（如 Win+V 剪贴板历史）注册。
+    ; 返回 HWND、完整身份 Map 或 0。Match 层不认识具体业务窗口类，避免反向依赖 modules。
+    static PopupResolver := 0
+
+    static PopupOverride() {
+        if (!IsObject(WindowIdentity.PopupResolver))
+            return 0
+        try {
+            r := WindowIdentity.PopupResolver.Call()
+            if (Type(r) = "Map" || IsInteger(r))
+                return r
+        } catch {
+            ; 弹层探测是热键谓词的辅助链路：探测异常时按“没有弹层”处理，不能让热键线程报错。
+        }
+        return 0
+    }
+
     static Of(hwndOrTitle := "A") {
+        if (hwndOrTitle = "A") {
+            popup := WindowIdentity.PopupOverride()
+            if (Type(popup) = "Map")
+                return popup
+            if (IsInteger(popup) && popup)
+                hwndOrTitle := popup
+        }
         h := WindowIdentity.Resolve(hwndOrTitle)
         id := Map("hwnd", h, "pid", 0, "name", "", "path", "", "class", "", "title", ""
                 , "root", h, "exists", false)
@@ -108,6 +170,16 @@ class WindowIdentity {
         fg := WinExist("A")
         if (!fg)
             return 0
+
+        popup := WindowIdentity.PopupOverride()
+        if (Type(popup) = "Map") {
+            ph := AppMatcher.Get(popup, "hwnd")
+            if (ph != "")
+                return Integer(ph)
+        } else if (IsInteger(popup) && popup) {
+            return popup
+        }
+
         cls := ""
         try cls := WinGetClass("ahk_id " fg)
         if (!WindowIdentity.ShellHost.Has(cls))
@@ -139,13 +211,54 @@ class WindowIdentity {
         return r ? r : hwnd
     }
 
-    ; 持久化用的稳定键：exe 完整路径 + 类名 + 标题
-    ; 不用 hwnd（每次重建都变），也不只用 exe（同 exe 多窗口会串）。
+    ; 人类可读 / 旧版兼容键：exe 完整路径 + 类名 + 标题。
+    ; 标题是匹配属性，会随文档、文件夹和加载状态变化，也可被多个窗口共用，
+    ; 因此它不再适合作为"同一扇窗口"的持久身份。新代码请按用途选择：
+    ;   PersistKey → WinState 的稳定家族键（路径 + 类名，可选 AUMID）
+    ;   RuntimeKey → Modes 墓碑等单次运行的窗口实例键（再加 pid + hwnd）
+    ;   Key        → 设置台展示 / 旧 winstate 兼容，不用于新写入的身份判断
     static Key(id) {
         if (!IsObject(id))
             id := WindowIdentity.Of(id)
         p := id["path"] != "" ? id["path"] : id["name"]
         return p "|" id["class"] "|" id["title"]
+    }
+
+    ; 跨标题变化稳定的"窗口家族"键。同 exe/class 的多个窗口会共享该键，
+    ; WinState 用槽位绑定与标题/几何提示区分实例，而不是把标题拼进主键。
+    static PersistKey(id) {
+        if (!IsObject(id))
+            id := WindowIdentity.Of(id)
+        p := id["path"] != "" ? id["path"] : id["name"]
+        return p "|" id["class"]
+    }
+
+    ; 单次运行内的窗口实例键：不读取标题，hwnd 重建即视为新实例。
+    ; 进程 + 类名的"跨 hwnd"别名只在类实例唯一时由 Modes 额外登记。
+    static RuntimeKey(id) {
+        if (!IsObject(id))
+            id := WindowIdentity.Of(id)
+        return WindowIdentity.PersistKey(id) "|pid=" id["pid"] "|hwnd=" id["hwnd"]
+    }
+
+    ; 供墓碑使用的进程级别名：同一进程内该类只此一个顶层窗口时才成立。
+    ; 多窗口应用（资源管理器、终端多窗）返回空串，避免退出一个窗口后所有窗口被禁。
+    static ProcessAlias(id) {
+        if (!IsObject(id))
+            id := WindowIdentity.Of(id)
+        if (!id["pid"] || !id["exists"] || !id["class"])
+            return ""
+        n := 0
+        for h in WinGetList("ahk_pid " id["pid"]) {
+            if (WinGetClass("ahk_id " h) != id["class"])
+                continue
+            if (DllCall("GetAncestor", "Ptr", h, "UInt", 2, "Ptr") != h) ; GA_ROOT
+                continue
+            n += 1
+            if (n > 1)
+                return ""
+        }
+        return n = 1 ? WindowIdentity.PersistKey(id) "|pid=" id["pid"] : ""
     }
 
     ; 调试/日志用的一行摘要
@@ -171,29 +284,10 @@ class MatchRules {
     static All() {
         if (IsObject(MatchRules.Cache))
             return MatchRules.Cache
-        m := Map()
-        if (FileExist(MatchRules.FilePath)) {
-            ; 自己按 UTF-8 读、自己拆行：实测 IniRead 遇到 UTF-8 BOM / UTF-16 会
-            ; 认不出段名，静默返回默认值（lib\Keys.ahk 头部也记了同一个坑）。
-            txt := ""
-            try txt := FileRead(MatchRules.FilePath, "UTF-8")
-            inSec := false
-            for line in StrSplit(txt, "`n") {
-                line := Trim(RTrim(line, "`r"))
-                if (line = "" || SubStr(line, 1, 1) = ";")
-                    continue
-                if (SubStr(line, 1, 1) = "[" && SubStr(line, -1) = "]") {
-                    inSec := (StrLower(Trim(line, "[] `t")) = "match")
-                    continue
-                }
-                if (!inSec)
-                    continue
-                p := InStr(line, "=")
-                if (!p)
-                    continue
-                m[Trim(SubStr(line, 1, p - 1))] := Trim(SubStr(line, p + 1))
-            }
-        }
+        ; match.ini 与 keys.ini 同为“段 + key=value”文本，统一走 IniText，
+        ; 避免 BOM/CRLF/编码回退和段识别出现第二套实现。
+        txt := IniText.ReadFile(MatchRules.FilePath)
+        m := IniText.ParseSection(txt, "Match")
         MatchRules.Cache := m
         return m
     }
@@ -218,16 +312,67 @@ class MatchRules {
     static Find(ns, opts := {})    => AppMatcher.First(MatchRules.Get(ns, "*"), opts)
     static Windows(ns, opts := {}) => AppMatcher.Windows(MatchRules.Get(ns, "*"), opts)
 
+    static ValidateName(ns) {
+        ns := Trim("" ns)
+        if (ns = "")
+            throw Error("命名空间不能为空")
+        if (InStr(ns, "`r") || InStr(ns, "`n"))
+            throw Error("命名空间不能包含换行")
+        if (InStr(ns, "="))
+            throw Error("命名空间不能包含等号 =（它是 match.ini 的键值分隔符）")
+        return ns
+    }
+
+    static ValidateRule(rule) {
+        rule := Trim("" rule)
+        if (InStr(rule, "`r") || InStr(rule, "`n"))
+            throw Error("匹配规则必须写在同一行，不能包含换行")
+        if (rule = "" || rule = "default" || rule = "*")
+            return rule
+
+        for clause in StrSplit(rule, "&") {
+            if (Trim(clause) = "")
+                continue
+            parsed := AppMatcher.ParseClause(clause)
+            if (parsed.Field != "pid" && parsed.Field != "hwnd")
+                continue
+
+            fieldLabel := (parsed.Field = "pid") ? "pid（进程 ID）" : "hwnd（窗口句柄）"
+            pattern := Trim(parsed.Pattern)
+            if (pattern = "")
+                throw Error(fieldLabel " 条件不能为空；多个候选请使用 | 分隔")
+            for candidate in StrSplit(pattern, "|") {
+                value := Trim(candidate)
+                if (value = "")
+                    throw Error(fieldLabel " 候选不能为空；多个十进制 ID 请使用 | 分隔")
+                if (!RegExMatch(value, "^[0-9*]+$"))
+                    throw Error(fieldLabel " 只能填写十进制数字或 * 通配片段，多个候选使用 | 分隔；不支持 0x 十六进制、负号、逗号或空格：" value)
+            }
+        }
+        return rule
+    }
+
+    static ValidateEntry(ns, rule) {
+        return [MatchRules.ValidateName(ns), MatchRules.ValidateRule(rule)]
+    }
+
     static Set(ns, rule) {
-        ; 全量重写（条目只有几个）：写 UTF-8，不用 IniWrite（会把文件变成 UTF-16，
-        ; IniRead 之后就读不出来；见 MatchRules.All 的注释）
+        ; match.ini 是逐行 key=value 文本；先校验分隔符/换行，避免原子写入本身成功
+        ; 却让下一次 All() 解析出另一个键或截断规则。
+        ns := MatchRules.ValidateName(ns)
+        rule := MatchRules.ValidateRule(rule)
+
+        ; 全量重写（条目只有几个）：写 UTF-8，不用 IniWrite（会改写编码且可能丢注释）。
+        ; 经 SettingsStore 同目录临时文件原子替换，避免写一半/删除后失败留下空文件。
         m := MatchRules.All()
-        m[ns] := rule
         txt := "; 模块 → 应用匹配规则（设置台生成，也可以手改）`n[Match]`n"
-        for k, v in m
-            txt .= k "=" v "`n"
-        try FileDelete(MatchRules.FilePath)
-        try FileAppend(txt, MatchRules.FilePath, "UTF-8")
+        for k, v in m {
+            val := (k = ns) ? rule : v
+            txt .= k "=" val "`n"
+        }
+        if (!m.Has(ns))
+            txt .= ns "=" rule "`n"
+        SettingsStore.WriteTextAtomic(MatchRules.FilePath, txt, "UTF-8")
         MatchRules.Cache := 0
         return 1
     }
@@ -257,17 +402,26 @@ class AppMatcher {
             c := Trim(clause)
             if (c = "")
                 continue
-            field := "name"
-            if (RegExMatch(c, "^(name|exe|title|class|path|pid):(.*)$", &m)) {
-                field := AppMatcher.Field(m[1])
-                c := m[2]
-            }
+            parsed := AppMatcher.ParseClause(c)
             rxs := []
-            for p in StrSplit(c, "|")
+            for p in StrSplit(parsed.Pattern, "|")
                 rxs.Push(AppMatcher.Glob(p))
-            groups.Push({field: field, rxs: rxs})
+            groups.Push({field: parsed.Field, rxs: rxs})
         }
         return groups
+    }
+
+    ; 解析单个“字段:模式”AND 子句；未写已知前缀时按旧的 name 通配处理。
+    ; 持久化校验和运行时编译共用此入口，避免字段大小写/前缀识别漂移。
+    static ParseClause(clause) {
+        c := Trim(clause)
+        field := "name"
+        pattern := c
+        if (RegExMatch(c, "i)^(name|exe|title|class|path|pid|hwnd):(.*)$", &m)) {
+            field := AppMatcher.Field(m[1])
+            pattern := m[2]
+        }
+        return {Field: field, Pattern: pattern}
     }
 
     ; 字段名归一：老写法 exe/app 都是"进程名"

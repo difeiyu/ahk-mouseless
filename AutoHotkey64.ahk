@@ -24,6 +24,7 @@ SetTitleMatchMode 2
 #Include lib\Segment.ahk
 #Include lib\HintProviders.ahk
 #Include lib\NativeSelection.ahk
+#Include lib\VimLineRegister.ahk
 
 #Include modules\Text.ahk
 #Include modules\Nav.ahk
@@ -32,21 +33,17 @@ SetTitleMatchMode 2
 #Include modules\Explorer.ahk
 #Include modules\Mouse.ahk
 #Include modules\Desktop.ahk
-#Include modules\Ime.ahk
 #Include modules\Caret.ahk
 #Include modules\Tray.ahk
-#Include modules\powertoys-peek.ahk
 #Include modules\Hint.ahk
+#Include modules\Clipvim.ahk
+#Include modules\Global.ahk
+#Include lib\SettingsStore.ahk
 #Include lib\SettingsGui.ahk
+#Include lib\TrayMenu.ahk
 
-; 托盘单击 = 打开设置台（用户选定）；双击保持 AHK 默认行为
-A_TrayMenu.ClickCount := 1
-A_TrayMenu.Add("设置台(&S)", (*) => SettingsGui.Open())
-try A_TrayMenu.Default := "设置台(&S)"      ; 让单击命中"设置台"而不是默认的 Open
-A_TrayMenu.Add()                      ; 分隔线
-A_TrayMenu.Add("重载(&R)", (*) => Reload())
-A_TrayMenu.Add("打开日志(&L)", (*) => Util.OpenLog())
-A_TrayMenu.Add("退出(&X)", (*) => ExitApp())
+; T13：右键托盘仅保留 Suspend/Pause/Exit；左键单击打开设置台。
+AppTray.Configure(() => SettingsGui.Open())
 
 ; --new-module 名字：只在 modules\ 里生成骨架并打印"还差入口这两行"，
 ; 不装任何热键、不启动（生成完立刻退出）。

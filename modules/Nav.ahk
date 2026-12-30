@@ -30,5 +30,5 @@ class Nav {
 
     }
 }
-; v1.7.0：自注册（Core 不再手写 Declare 清单）
+
 Modules.Register(Nav)

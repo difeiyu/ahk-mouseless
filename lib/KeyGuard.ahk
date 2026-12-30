@@ -46,19 +46,29 @@ class KeyGuard {
     ; 钩子层是"系统分发之前"，它说吞就是吞，不存在漏。
     static TrapVk := 0
     static TrapHit := 0
+    static TrapPerfStart := 0
 
-    ; keys 可以是 "j" / "LCtrl" / "vk4A" 这类 AHK 键名
-    static Start(blockKeys, watchKeys := [], trapKey := "") {
+    ; 重建本轮鼠标模式的键位集合。VkNames 也必须一起清空：
+    ; 否则用户删掉/改键后，旧 VK→键名会一直留在进程内（DownNames 虽只查当前
+    ; Down，但键位表本身已经不是单一真相，长期运行会累积陈旧映射）。
+    static Configure(blockKeys, watchKeys := [], trapKey := "") {
+        KeyGuard.VkNames := Map()
         KeyGuard.Block := KeyGuard.VkSet(blockKeys)
         KeyGuard.Watch := KeyGuard.VkSet(watchKeys)
-        KeyGuard.Down := Map()
         KeyGuard.TrapVk := 0
-        KeyGuard.TrapHit := 0
         if (trapKey != "") {
             vk := 0
             try vk := GetKeyVK(trapKey)
             KeyGuard.TrapVk := vk
         }
+    }
+
+    ; keys 可以是 "j" / "LCtrl" / "vk4A" 这类 AHK 键名
+    static Start(blockKeys, watchKeys := [], trapKey := "") {
+        KeyGuard.Configure(blockKeys, watchKeys, trapKey)
+        KeyGuard.Down := Map()
+        KeyGuard.TrapHit := 0
+        KeyGuard.TrapPerfStart := 0
         KeyGuard.Active := true
         if (KeyGuard.Installed)
             return true
@@ -71,10 +81,21 @@ class KeyGuard {
                                , "Ptr", KeyGuard.Cb, "Ptr", 0, "UInt", 0, "Ptr")
         if (!KeyGuard.Hook) {
             KeyGuard.Active := false
+            KeyGuard.ReleaseCallback()
             return false
         }
         KeyGuard.Installed := true
         return true
+    }
+
+    ; 回调内存只能在确认不再被系统钩子引用后释放。CallbackFree 自身失败也要把
+    ; AHK 侧引用清零，避免下一轮 Start 覆盖字段后无法再释放。
+    static ReleaseCallback() {
+        if (KeyGuard.Cb) {
+            try CallbackFree(KeyGuard.Cb)
+            KeyGuard.Cb := 0
+        }
+        KeyGuard.CbBind := 0
     }
 
     static Stop(*) {
@@ -82,17 +103,15 @@ class KeyGuard {
         KeyGuard.Down := Map()
         KeyGuard.TrapVk := 0
         KeyGuard.TrapHit := 0
+        KeyGuard.TrapPerfStart := 0
         if (KeyGuard.Installed) {
+            ; Unhook 成功后才能释放 Cb；若 DllCall 抛错，保留 Hook/Cb 供外层
+            ; GuardCall 记录并在后续清理/退出时重试，避免系统仍可能回调已释放内存。
             DllCall("UnhookWindowsHookEx", "Ptr", KeyGuard.Hook)
             KeyGuard.Installed := false
             KeyGuard.Hook := 0
         }
-        if (KeyGuard.Cb) {
-            ; 回调指针要留到卸载之后再释放
-            try CallbackFree(KeyGuard.Cb)
-            KeyGuard.Cb := 0
-        }
-        KeyGuard.CbBind := 0
+        KeyGuard.ReleaseCallback()
         return 1
     }
 
@@ -125,20 +144,72 @@ class KeyGuard {
         return out
     }
 
-    static IsDown(vk) => (KeyGuard.Active && KeyGuard.Down.Has(vk)) ? 1 : 0
+    static IsDown(vk) {
+        try {
+            if (KeyGuard.Active && KeyGuard.Down.Has(vk))
+                return 1
+        }
+        return 0
+    }
+
+    ; 低级钩子回调不能因内存记账结构损坏而抛异常；状态查询失败按“未按下”降级。
+    static HasDown(vk) {
+        try {
+            if (KeyGuard.Down.Has(vk))
+                return true
+        }
+        return false
+    }
+
+    static MarkDown(vk) {
+        try KeyGuard.Down[vk] := 1
+    }
+
+    static MarkBlocked(vk) {
+        try {
+            KeyGuard.Down[vk] := 1
+            KeyGuard.Blocked += 1
+            KeyGuard.RecordSwallow(vk)
+        }
+    }
+
+    ; 钩子层吞键记录只做内存自增；开关读取、键名拼接、Modes.Current 或 Hit()
+    ; 任一异常都不能逃出 Fast 回调，更不能影响下面的 return 1 阻断决策。
+    static RecordSwallow(vk) {
+        try {
+            if (!SwallowLog.Record)
+                return
+            keyName := KeyGuard.VkNames.Has(vk) ? KeyGuard.VkNames[vk] : "vk" vk
+            SwallowLog.Hit(Modes.Current, keyName)
+        }
+    }
 
     ; 取一次"陷阱键被按过"的标记（Tick 每轮问一次）。
     ; 这里**不做动作**：钩子是 Fast 回调，绝不能在里面跑 Mouse.Leave 那种重活。
     static TakeTrap() {
         if (!KeyGuard.TrapHit)
             return false
+        trapStart := KeyGuard.TrapPerfStart
         KeyGuard.TrapHit := 0
+        KeyGuard.TrapPerfStart := 0
+        Perf.Mark("keyguard.trap.dispatch-delay", trapStart)
         return true
     }
 
     ; 钩子本体。注意这是 "Fast" 回调：没有新线程，只能做极轻的事
     ; （NumGet / Map 操作）。绝对不能 Sleep / MsgBox / 弹提示。
+    ; Fast 钩子边界耗时。Perf 默认关闭时 Perf.Now/Mark 都是快速返回；
+    ; 不改变阻断返回值、CallNextHookEx 顺序和异常隔离语义。
     static Proc(nCode, wParam, lParam) {
+        perfStart := Perf.Now()
+        try {
+            return KeyGuard.Dispatch(nCode, wParam, lParam)
+        } finally {
+            Perf.Mark("keyguard.proc.work", perfStart)
+        }
+    }
+
+    static Dispatch(nCode, wParam, lParam) {
         if (!KeyGuard.Active || nCode < 0)
             return DllCall("CallNextHookEx", "Ptr", 0, "Int", nCode, "UPtr", wParam, "Ptr", lParam)
         vk := NumGet(lParam, 0, "UInt")
@@ -155,9 +226,13 @@ class KeyGuard {
                 KeyGuard.Unmark(vk)
                 return 1
             }
-            if (!KeyGuard.Down.Has(vk)) {                ; 只记首次按下，自动重复不重复记
-                KeyGuard.Down[vk] := 1
-                KeyGuard.TrapHit += 1
+            try {
+                if (!KeyGuard.HasDown(vk)) {             ; 只记首次按下，自动重复不重复记
+                    KeyGuard.MarkDown(vk)
+                    KeyGuard.TrapHit += 1
+                    if (!KeyGuard.TrapPerfStart)
+                        KeyGuard.TrapPerfStart := Perf.Now()
+                }
             }
             return 1
         }
@@ -173,18 +248,14 @@ class KeyGuard {
         }
 
         if (KeyGuard.Block.Has(vk)) {
-            KeyGuard.Down[vk] := 1
-            KeyGuard.Blocked += 1
-            ; v1.7.0（T3）：钩子层吞掉的键也进吞键记录。只做 Map 自增（Hit 内部
-            ; 保证不碰文件），异常一律吞掉 —— 钩子里抛异常会弹框并断掉整条吞键链。
-            if (SwallowLog.Record)
-                try SwallowLog.Hit(Modes.Current, KeyGuard.VkNames.Has(vk) ? KeyGuard.VkNames[vk] : "vk" vk)
+            ; 阻断返回值优先于所有记账状态；MarkBlocked 内部已隔离辅助记录异常。
+            KeyGuard.MarkBlocked(vk)
             return 1                       ; 连同自动重复一起吞
         }
         if (KeyGuard.Watch.Has(vk)) {
-            if (KeyGuard.Down.Has(vk))
+            if (KeyGuard.HasDown(vk))
                 return 1                   ; 自动重复：吞掉
-            KeyGuard.Down[vk] := 1
+            KeyGuard.MarkDown(vk)
             return DllCall("CallNextHookEx", "Ptr", 0, "Int", nCode, "UPtr", wParam, "Ptr", lParam)
         }
         KeyGuard.Unmark(vk)                ; 不在名单里的键，不记账
@@ -194,7 +265,9 @@ class KeyGuard {
     ; v1.4.5 实测坑：v2 的 Map.Delete(不存在的键) 会抛 "Item has no value"，
     ; 而钩子回调里抛异常 = 弹错误框 + 整个吞键链断掉。所以必须先判存在。
     static Unmark(vk) {
-        if (KeyGuard.Down.Has(vk))
-            KeyGuard.Down.Delete(vk)
+        try {
+            if (KeyGuard.Down.Has(vk))
+                KeyGuard.Down.Delete(vk)
+        }
     }
 }

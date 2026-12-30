@@ -1,0 +1,13 @@
+# ahk-mouseless Rust 运行时工作区（Phase 2 起）
+#
+# 现有 acc-model / segment 仍是独立 crate（各自 target 与 build 脚本），
+# 暂不并入本工作区；待 Phase 3 runtime 复用 acc-model 时再统一收敛。
+[workspace]
+resolver = "2"
+members = ["native-runtime"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

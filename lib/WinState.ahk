@@ -3,13 +3,17 @@
 ;
 ; 需求：窗口关掉以后再打开，位置 / 大小 / 最大化状态 / 上次用的模式 都回来。
 ;
-; 为什么不能只看 hwnd：hwnd 每次重建都变；只看 exe 也不行（同 exe 多窗口会串）。
-; 所以键用 WindowIdentity.Key() = exe 完整路径 | 窗口类 | 标题，三件套一起，
-; 这是"同一个窗口"最稳的近似（标题会随文档变，但同标题的同类窗口本来就该共享布局，
-; 想看更细可以改用 match.ini 那种规则去做别名）。
+; 身份分三层：
+;   Key   旧版展示/兼容键 = 路径 | 类 | 标题
+;   Base  稳定家族键 = 路径 | 类（WindowIdentity.PersistKey，不随标题改变）
+;   Section 具体槽位 = Base 的稳定哈希（旧记录沿用旧段名，新记录按 #1/#2 分配）
+; 标题和几何只用于把"新出现的 hwnd"关联到既有槽位，不再充当身份本身。
+; 同一 hwnd 一旦绑定槽位，之后标题怎么变、焦点怎么来回，都沿用同一槽位。
 ;
 ; 记什么（每条）：
-;   Key   身份三件套（人看）
+;   Key   旧版身份三件套（人看 / 兼容）
+;   Base  稳定窗口家族键（槽位归属）
+;   Title 关联提示（同 Base 多窗口时优先匹配同名，其次按几何最近）
 ;   Rect  x,y,w,h
 ;   Max   0/1（最大化）
 ;   Mode  上次用的模式（base/normal/mouse…，visual 折回 normal，和 Modes 的记忆同口径）
@@ -25,9 +29,12 @@
 ;   [WinState] AnyWindow=0   1 = 连"从没进过模式"的普通窗口也记（默认只记用过的）
 ; ============================================================
 
+#Include IniText.ahk
+
 class WinState {
     static File := Paths.Ini("winstate")
     static Data := 0                  ; section → {Key,Rect,Max,Mode,When}
+    static Bound := 0                 ; 根 hwnd → section（本次运行内绑定，标题变化不换槽）
     static Loaded := false
     static Live := 0                  ; hwnd → 快照（进程内，destroy 时落盘用）
     static Applied := 0               ; 本次会话已恢复过的 hwnd（避免反复搬）
@@ -36,6 +43,7 @@ class WinState {
     static RestoreOn := true
     static AnyWindow := false
     static Verbose := false          ; [WinState] Verbose=1：把快照/跳过原因写日志（排查"记不住"用）
+    static LastError := ""
 
     static Init() {
         if (WinState.Loaded)
@@ -43,24 +51,19 @@ class WinState {
         WinState.Loaded := true
         WinState.Live := Map()
         WinState.Applied := Map()
+        WinState.Bound := Map()
         WinState.Enabled := Config.Bool("WinState", "Enabled", 1)
         WinState.RestoreOn := Config.Bool("WinState", "Restore", 1)
         WinState.AnyWindow := Config.Bool("WinState", "AnyWindow", 0)
         WinState.Verbose := Config.Bool("WinState", "Verbose", 0)
         WinState.Data := Map()
-        if (!FileExist(WinState.File))
-            return
-        try {
-            txt := FileRead(WinState.File, "UTF-8")
-        } catch {
-            return
-        }
+        txt := IniText.ReadFile(WinState.File)
         cur := ""
         for line in StrSplit(txt, "`n") {
             line := RTrim(line, "`r")
             if (SubStr(line, 1, 1) = "[" && SubStr(line, -1) = "]") {
                 cur := SubStr(line, 2, StrLen(line) - 2)
-                WinState.Data[cur] := {Key: "", Rect: "", Max: 0, Mode: "", When: ""}
+                WinState.Data[cur] := {Key: "", Fam: "", Title: "", Rect: "", Max: 0, Mode: "", When: ""}
                 continue
             }
             if (cur = "")
@@ -77,6 +80,10 @@ class WinState {
             d := WinState.Data[cur]
             if (k = "Key")
                 d.Key := v
+            else if (k = "Base")
+                d.Fam := v       ; 内部不能叫 Base：对象都继承 .Base 原型，HasProp 会误真
+            else if (k = "Title")
+                d.Title := v
             else if (k = "Rect")
                 d.Rect := v
             else if (k = "Max")
@@ -86,6 +93,53 @@ class WinState {
             else if (k = "When")
                 d.When := v
         }
+        ; 旧版只有 Key=路径|类|标题：补出 Base/Title 供新逻辑关联，段名保持不动。
+        for sec, d in WinState.Data {
+            if (d.Fam = "" && d.Key != "")
+                WinState.SplitLegacyKey(d)
+        }
+    }
+
+    static SplitLegacyKey(d) {
+        p1 := InStr(d.Key, "|")
+        if (!p1)
+            return
+        rest := SubStr(d.Key, p1 + 1)
+        p2 := InStr(rest, "|")
+        if (!p2)
+            return
+        d.Fam := SubStr(d.Key, 1, p1 - 1) "|" SubStr(rest, 1, p2 - 1)
+        if (d.HasProp("Title") && d.Title = "")
+            d.Title := SubStr(rest, p2 + 1)
+    }
+
+    static BaseOf(d) {
+        if (d.HasProp("Fam") && d.Fam != "")
+            return d.Fam
+        k := d.HasProp("Key") ? d.Key : ""
+        p1 := InStr(k, "|")
+        if (!p1)
+            return ""
+        rest := SubStr(k, p1 + 1)
+        p2 := InStr(rest, "|")
+        return p2 ? SubStr(k, 1, p1 - 1) "|" SubStr(rest, 1, p2 - 1) : ""
+    }
+
+    static TitleOf(d) {
+        if (d.HasProp("Title") && d.Title != "")
+            return d.Title
+        k := d.HasProp("Key") ? d.Key : ""
+        p1 := InStr(k, "|")
+        if (!p1)
+            return ""
+        rest := SubStr(k, p1 + 1)
+        p2 := InStr(rest, "|")
+        return p2 ? SubStr(rest, p2 + 1) : ""
+    }
+
+    static EnsureBound() {
+        if (!IsObject(WinState.Bound))
+            WinState.Bound := Map()
     }
 
     ; 身份 → INI 段名（段名不能有换行/方括号，用哈希最省事）
@@ -99,6 +153,64 @@ class WinState {
         return Format("{:08x}", h)
     }
 
+    static ClaimedByOther(section, rootHwnd) {
+        WinState.EnsureBound()
+        for h, sec in WinState.Bound
+            if (sec = section && h != rootHwnd)
+                return true
+        return false
+    }
+
+    ; 在有记录的槽位里挑一个：同标题优先；仅 Restore 走几何最近回退。
+    ; 已被本次运行另一个 hwnd 占用的槽位不抢，保证"同应用同名窗口"各用各的。
+    static FindSection(id, rect := 0, allowGeometry := false) {
+        WinState.Init()
+        baseKey := WindowIdentity.PersistKey(id)
+        rootHwnd := id["root"] ? id["root"] : id["hwnd"]
+        best := ""
+        bestScore := -1
+        bestTie := 0
+        for sec, d in WinState.Data {
+            if (WinState.BaseOf(d) != baseKey)
+                continue
+            if (WinState.ClaimedByOther(sec, rootHwnd))
+                continue
+            score := 0
+            if (WinState.TitleOf(d) = id["title"])
+                score += 1000000000
+            else if (!allowGeometry)
+                continue
+            if (allowGeometry && IsObject(rect)) {
+                parts := StrSplit(d.Rect, ",")
+                if (parts.Length = 4) {
+                    cx := parts[1] / 1 + parts[3] / 2
+                    cy := parts[2] / 1 + parts[4] / 2
+                    dist := Abs(cx - (rect.X + rect.W / 2)) + Abs(cy - (rect.Y + rect.H / 2))
+                    ; 同标题时距离只作同分排序；不同标题时也允许按位置认领。
+                    score += (score > 0 ? 0 : 500000000) + Max(0, 400000000 - dist)
+                }
+            }
+            if (score > bestScore || (score = bestScore && d.When > bestTie)) {
+                best := sec
+                bestScore := score
+                bestTie := d.When
+            }
+        }
+        return best
+    }
+
+    static NewSection(baseKey, rootHwnd) {
+        WinState.Init()
+        n := 1
+        loop 10000 {
+            sec := WinState.Section(baseKey "#" n)
+            if (!WinState.Data.Has(sec) && !WinState.ClaimedByOther(sec, rootHwnd))
+                return sec
+            n += 1
+        }
+        throw Error("WinState 槽位已满：" baseKey)
+    }
+
     ; ---------- 快照 ----------
     ; 把 hwnd 当前的位置/最大化/模式记进内存（不落盘）
     static Snapshot(hwnd := 0, mode := "") {
@@ -108,14 +220,15 @@ class WinState {
         h := hwnd ? hwnd : WinExist("A")
         if (!h || !WinExist("ahk_id " h)) {
             if (WinState.Verbose)
-                Util.Log("窗口状态：跳过快照（没有前台窗口 " h "）")
+                Util.LogDebug("窗口状态：跳过快照（没有前台窗口 " h "）")
             return 0
         }
         id := WindowIdentity.Of(h)
         key := WindowIdentity.Key(id)
-        if (!WinState.AnyWindow && !WinState.Used(h, key)) {
+        baseKey := WindowIdentity.PersistKey(id)
+        if (!WinState.AnyWindow && !WinState.Used(h, baseKey)) {
             if (WinState.Verbose)
-                Util.Log("窗口状态：跳过快照（这个窗口还没进过模式，" id["name"] "）")
+                Util.LogDebug("窗口状态：跳过快照（这个窗口还没进过模式，" id["name"] "）")
             return 0
         }
         ; v1.8.7：这里原来是 `try pos := WinGetPos("ahk_id " h)` —— AHK v2 的 WinGetPos
@@ -128,7 +241,7 @@ class WinState {
         try WinGetPos(&px, &py, &pw, &ph, "ahk_id " h)
         if (pw <= 0 || ph <= 0) {
             if (WinState.Verbose)
-                Util.Log("窗口状态：跳过快照（拿不到位置 " h "）")
+                Util.LogDebug("窗口状态：跳过快照（拿不到位置 " h "）")
             return 0
         }
         pos := {X: px, Y: py, W: pw, H: ph}
@@ -136,24 +249,42 @@ class WinState {
         try mm := WinGetMinMax("ahk_id " h)
         if (mode = "")
             mode := WinState.ModeOf(h)
-        WinState.Live[Modes.Root(h)] := {Key: key, Name: id["name"], Class: id["class"]
+        rootHwnd := Modes.Root(h)
+        WinState.EnsureBound()
+        sec := WinState.Bound.Has(rootHwnd) ? WinState.Bound[rootHwnd] : ""
+        if (sec = "") {
+            ; 焦点进入时通常已经 Restore 并绑定；这里只做"同名精确关联"，
+            ; 不做几何猜测，避免新开窗口的快照抢走别的窗口的布局。
+            sec := WinState.FindSection(id, 0, false)
+            if (sec = "")
+                sec := WinState.NewSection(baseKey, rootHwnd)
+            WinState.Bound[rootHwnd] := sec
+        }
+        WinState.Live[rootHwnd] := {Sec: sec, Key: key, Fam: baseKey, Title: id["title"]
+                                       , Name: id["name"], Class: id["class"]
                                        , X: pos.X, Y: pos.Y, W: pos.W, H: pos.H
                                        , Max: (mm = 1) ? 1 : 0, Mode: mode
                                        , When: FormatTime(, "yyyy-MM-dd HH:mm")}
         if (WinState.Verbose)
-            Util.Log("窗口状态：快照 " h "（mode=" mode " rect=" pos.X "," pos.Y "," pos.W "x" pos.H "）")
+            Util.LogDebug("窗口状态：快照 " h "（mode=" mode " rect=" pos.X "," pos.Y "," pos.W "x" pos.H "）")
         return 1
     }
 
     ; 这个窗口"值得记"吗：进过模式（Modes.Mem）或本来就是当前模式窗口
-    static Used(hwnd, key) {
+    static Used(hwnd, baseKey) {
+        WinState.EnsureBound()
         r := Modes.Root(hwnd)
         if (Modes.Mem.Has(r))
+            return true
+        if (WinState.Bound.Has(r))
             return true
         if (Modes.Current != "base" && Modes.CurHwnd && Modes.Root(Modes.CurHwnd) = r)
             return true
         ; 有历史记录（以前用过）也继续记，否则第二次打开就不更新了
-        return WinState.Data.Has(WinState.Section(key))
+        for sec, d in WinState.Data
+            if (WinState.BaseOf(d) = baseKey)
+                return true
+        return false
     }
 
     static ModeOf(hwnd) {
@@ -175,37 +306,62 @@ class WinState {
         r := Modes.Root(hwnd)
         if (!WinState.Live.Has(r)) {
             if (WinState.Verbose)
-                Util.Log("窗口状态：没有快照可落盘（" hwnd "）")
+                Util.LogDebug("窗口状态：没有快照可落盘（" hwnd "）")
             return 0
         }
         s := WinState.Live[r]
         WinState.Live.Delete(r)
-        sec := WinState.Section(s.Key)
-        WinState.Data[sec] := {Key: s.Key, Rect: s.X "," s.Y "," s.W "," s.H
+        WinState.EnsureBound()
+        sec := (s.HasProp("Sec") && s.Sec != "") ? s.Sec
+             : (WinState.Bound.Has(r) ? WinState.Bound[r] : WinState.Section(s.Key))
+        WinState.Bound[r] := sec
+        WinState.Data[sec] := {Key: s.Key
+                             , Fam: s.HasProp("Fam") ? s.Fam : ""
+                             , Title: s.HasProp("Title") ? s.Title : ""
+                             , Rect: s.X "," s.Y "," s.W "," s.H
                              , Max: s.Max, Mode: s.Mode, When: s.When}
-        Util.Log("窗口状态落盘 " hwnd "（mode=" s.Mode " rect=" s.X "," s.Y "," s.W "," s.H "）")
+        Util.LogInfo("窗口状态落盘 " hwnd "（mode=" s.Mode " rect=" s.X "," s.Y "," s.W "," s.H "）")
         WinState.Save()
         return 1
     }
 
     static Save(*) {
         WinState.Init()
-        Util.Log("WinState.Save 开始（" WinState.Data.Count " 条）")
-        txt := "; 自动生成（v1.7.0 窗口状态），别手改；设置台「窗口」页可以清空`n"
+        Util.LogDebug("WinState.Save 开始（" WinState.Data.Count " 条）")
+        try {
+            WinState.Persist()
+        } catch as e {
+            WinState.LastError := e.Message
+            Util.LogError("WinState.Save 写盘失败：" WinState.File "：" e.Message " @ " e.Stack)
+            ; 坑（实测 v2.0.26）：OnExit 回调返回**非 0** 会阻止退出 —— 这里只是"顺手存一下"，
+            ; 必须返回 0，否则脚本 ExitApp 后就永远退不掉（表现成"测试跑完不退出"）。
+            ; WinState.Data 仍保留在内存中，后续 destroy/退出可再次重试。
+            return 0
+        }
+        WinState.LastError := ""
+        Util.LogDebug("WinState.Save 结束")
+        return 0
+    }
+
+    ; 实际序列化 + 原子替换；需要让 GUI 清空动作感知失败时直接调用本方法并处理异常。
+    static Persist() {
+        txt := "; 自动生成（窗口状态，稳定槽位格式），别手改；设置台「窗口」页可以清空`n"
         for sec, d in WinState.Data {
             txt .= "[" sec "]`n"
             txt .= "Key=" d.Key "`n"
+            baseKey := d.HasProp("Fam") ? d.Fam : ""
+            title := d.HasProp("Title") ? d.Title : ""
+            if (baseKey != "")
+                txt .= "Base=" baseKey "`n"
+            if (title != "")
+                txt .= "Title=" title "`n"
             txt .= "Rect=" d.Rect "`n"
             txt .= "Max=" d.Max "`n"
             txt .= "Mode=" d.Mode "`n"
             txt .= "When=" d.When "`n`n"
         }
-        try FileDelete(WinState.File)
-        try FileAppend(txt, WinState.File, "UTF-8")
-        Util.Log("WinState.Save 结束")
-        ; 坑（实测 v2.0.26）：OnExit 回调返回**非 0** 会阻止退出 —— 这里只是"顺手存一下"，
-        ; 必须返回 0，否则脚本 ExitApp 后就永远退不掉（表现成"测试跑完不退出"）。
-        return 0
+        SettingsStore.WriteTextAtomic(WinState.File, txt, "UTF-8")
+        return true
     }
 
     ; ---------- 恢复 ----------
@@ -218,9 +374,16 @@ class WinState {
         if (!h || WinState.Applied.Has(h))
             return 0
         id := WindowIdentity.Of(h)
-        sec := WinState.Section(WindowIdentity.Key(id))
+        WinState.EnsureBound()
+        px := 0, py := 0, pw := 0, ph := 0
+        try WinGetPos(&px, &py, &pw, &ph, "ahk_id " h)
+        rect := {X: px, Y: py, W: pw, H: ph}
+        sec := WinState.Bound.Has(h) ? WinState.Bound[h] : ""
+        if (sec = "" || !WinState.Data.Has(sec))
+            sec := WinState.FindSection(id, rect, true)
         if (!WinState.Data.Has(sec))
             return 0
+        WinState.Bound[h] := sec
         d := WinState.Data[sec]
         WinState.Applied[h] := 1
         ; 只在窗口还没被用户摆过的时候搬（最大化窗口不搬位置，交给 WinMaximize）
@@ -235,7 +398,7 @@ class WinState {
         ; 模式记忆：写进 Modes.Mem，让 Modes.OnFocus 的第 3 步按正常路径恢复
         if (d.Mode != "" && d.Mode != "base" && Modes.Remember && Modes.Remembers(d.Mode))
             Modes.Mem[h] := d.Mode
-        Util.Log("恢复窗口 " h " 的位置/大小/模式（" id["name"] " " d.Rect " max=" d.Max " mode=" d.Mode "）")
+        Util.LogInfo("恢复窗口 " h " 的位置/大小/模式（" id["name"] " " d.Rect " max=" d.Max " mode=" d.Mode "）")
         return 1
     }
 
@@ -257,7 +420,7 @@ class WinState {
         ; A1：快照里有 WinGetPos / WinGetMinMax / 身份查询，不在模式切换同步段里做，
         ; 走异步槽延后执行；同槽只留最新一条，旧代次任务由 Async 丢弃。
         Modes.On("*").Enter((ctx) => Async.Post(() => WinState.Snapshot(0, ""), "winstate.snap"))
-        Util.Log("窗口状态：已启用（" WinState.File "）")
+        Util.LogInfo("窗口状态：已启用（" WinState.File "）")
     }
 
     ; 焦点变化：先把"上一个窗口"快照下来，再尝试恢复新窗口
@@ -278,6 +441,9 @@ class WinState {
         if (Modes.Root(h) != h)
             return                        ; 弹出层销毁不落盘（它的根是主窗口）
         WinState.Flush(h)
+        WinState.EnsureBound()
+        if (WinState.Bound.Has(h))
+            WinState.Bound.Delete(h)
         if (WinState.Applied.Has(h))
             WinState.Applied.Delete(h)
         if (WinState.LastHwnd = h)
@@ -295,12 +461,35 @@ class WinState {
         return out
     }
 
+    ; 设置台“打开文件”前调用：文件尚不存在时先写说明头，避免记事本提示找不到文件。
+    ; 已存在（包括空文件/用户手工文件）时绝不覆盖。
+    static EnsureFile() {
+        WinState.Init()
+        if (FileExist(WinState.File))
+            return false
+        WinState.Persist()
+        return true
+    }
+
     static Clear() {
         WinState.Init()
+        oldData := WinState.Data
+        oldLive := WinState.Live
+        oldBound := WinState.Bound
         WinState.Data := Map()
         WinState.Live := Map()
-        try FileDelete(WinState.File)
-        try FileAppend("; 自动生成（v1.7.0 窗口状态），别手改`n", WinState.File, "UTF-8")
+        WinState.Bound := Map()
+        try {
+            WinState.Persist()
+        } catch as e {
+            ; 写空文件失败时恢复内存，避免设置台显示已清空但磁盘旧状态仍在。
+            WinState.Data := oldData
+            WinState.Live := oldLive
+            WinState.Bound := oldBound
+            WinState.LastError := e.Message
+            throw Error("窗口状态清空写入失败：" e.Message)
+        }
+        WinState.LastError := ""
         return 1
     }
 }
